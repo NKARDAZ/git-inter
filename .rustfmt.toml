@@ -1,0 +1,61 @@
+# Commented rules is nightly unstable feature, will be uncommented when stable
+
+edition = "2024"
+style_edition = "2024"
+max_width = 100
+newline_style = "Unix"
+
+# Indentation
+hard_tabs = true
+tab_spaces = 1
+# indent_style = "Block"
+
+# Formatting heuristics and line widths
+use_small_heuristics = "Default"
+array_width = 60
+attr_fn_like_width = 70
+chain_width = 60
+fn_call_width = 60
+single_line_if_else_max_width = 50
+single_line_let_else_max_width = 50
+struct_lit_width = 18
+struct_variant_width = 35
+
+# Imports and module organization
+# group_imports = "StdExternalCrate"
+# imports_granularity = "Crate"
+# imports_layout = "Mixed"
+reorder_imports = true
+# reorder_impl_items = true
+reorder_modules = true
+
+# Blocks, expressions and operators
+# binop_separator = "Front"
+# brace_style = "SameLineWhere"
+# control_brace_style = "AlwaysSameLine"
+# empty_item_single_line = true
+# force_multiline_blocks = false
+fn_params_layout = "Tall"
+# match_arm_indent = true
+match_block_trailing_comma = false
+# spaces_around_ranges = false
+# struct_lit_single_line = true
+# trailing_comma = "Vertical"
+# trailing_semicolon = true
+
+# Documentation and comments
+# comment_width = 80
+# doc_comment_code_block_small_heuristics = "Default"
+# doc_comment_code_block_width = 100
+# format_code_in_doc_comments = true
+# normalize_comments = true
+# normalize_doc_attributes = false
+# wrap_comments = true
+
+# Macros and string literals
+# format_macro_bodies = true
+# format_macro_matchers = true
+# format_strings = true
+
+# Generated source files
+# format_generated_files = false

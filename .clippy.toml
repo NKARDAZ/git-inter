@@ -1,0 +1,71 @@
+msrv = "1.100.1"
+
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 100
+type-complexity-threshold = 200
+
+cognitive-complexity-threshold = 20
+
+enum-variant-size-threshold = 200
+enum-variant-name-threshold = 3
+
+single-char-binding-names-threshold = 2
+
+literal-representation-threshold = 16
+
+large-error-ignored = [  ]
+large-error-threshold = 128
+
+pass-by-value-size-limit = 256
+trivial-copy-size-limit = 64
+
+array-size-threshold = 512
+future-size-threshold = 256
+unnecessary-box-size = 256
+vec-box-size-threshold = 256
+
+min-ident-chars-threshold = 1
+min-ident-chars-lint-trait-impl = true
+
+excessive-nesting-threshold = 3
+
+avoid-breaking-exported-api = true
+check-private-items = true
+
+warn-on-all-wildcard-imports = true
+
+upper-case-acronyms-aggressive = true
+
+struct-field-name-threshold = 3
+
+max-fn-params-bools = 3
+max-struct-bools = 3
+max-trait-bounds = 3
+
+max-include-file-size = 10485760
+
+stack-size-threshold = 512000
+
+too-large-for-stack = 150
+
+allow-panic-in-tests = true
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+allow-dbg-in-tests = false
+allow-print-in-tests = true
+allow-unwrap-in-consts = false
+allow-expect-in-consts = false
+
+disallowed-fields = [  ]
+disallowed-macros = [  ]
+disallowed-methods = [  ]
+disallowed-names = [ "foo", "baz", "quux" ]
+disallowed-types = [  ]
+allow-unwrap-types = [  ]
+
+allowed-idents-below-min-chars = [ "i", "j", "x", "y", "z", "w", "n" ]
+allowed-prefixes = [ "to", "as", "into", "from", "try_into", "try_from" ]
+allowed-scripts = [ "Latin" ]
+allowed-wildcard-imports = [  ]
+
+third-party = [  ]

@@ -1,0 +1,19 @@
+[package]
+name = "git-inter-core"
+description = "Core of git-inter: inters selected files and directories from remote Git repositories without cloning them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

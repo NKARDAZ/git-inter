@@ -1,0 +1,79 @@
+[global]
+line-length = 80
+respect-gitignore = true
+editorconfig = true
+exclude = [
+  "target/**",
+  "**/target/**"
+]
+
+[per-file-ignores]
+"README.md" = [
+  "MD033", # Inline HTML
+  "MD041", # First line in file should be a top-level heading
+]
+
+[MD013]
+line-length = 80
+code-blocks = false
+tables = false
+reflow = true
+
+[MD025]
+level = 1
+front-matter-title = "title"
+
+[MD048]
+style = "backtick"
+
+[MD007]
+indent = 2
+
+[MD004]
+style = "dash"
+
+[MD003]
+style = "atx"
+
+[MD026]
+punctuation = ".,;:!"
+
+[code-block-tools]
+enabled = true
+normalize-language = "linguist"
+on-error = "warn"
+timeout = 30000
+
+[code-block-tools.language-aliases]
+rs = "rust"
+sh = "shell"
+bash = "shell"
+yml = "yaml"
+
+[code-block-tools.languages.rust]
+format = [ "rustfmt" ]
+lint = [ "rustfmt" ]
+
+[code-block-tools.languages.toml]
+format = [ "taplo" ]
+
+[code-block-tools.languages.json]
+format = [ "prettier" ]
+
+[code-block-tools.languages.yaml]
+format = [ "prettier" ]
+
+[code-block-tools.languages.css]
+format = [ "prettier" ]
+
+[code-block-tools.languages.scss]
+format = [ "prettier" ]
+
+[code-block-tools.languages.html]
+format = [ "prettier" ]
+
+[code-block-tools.languages.javascript]
+format = [ "prettier" ]
+
+[code-block-tools.languages.typescript]
+format = [ "prettier" ]

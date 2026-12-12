@@ -1,0 +1,288 @@
+# Inter
+
+Inter is a Git subcommand for selectively synchronizing files and directories
+from other repositories into a project. It provides file-level vendoring
+without adding a full clone, submodule, or subtree to the project.
+
+A source identifies a repository and revision. An artifact maps a file or
+directory from that source to a local path. Inter records synchronized commits
+in a lock file so that updates are reproducible and upstream changes can be
+compared with the local state.
+
+## Features
+
+- Import individual files, directories, or complete repository trees.
+- Follow a branch or tag, use the remote `HEAD`, or pin an exact commit.
+- Synchronize multiple repositories through one configuration.
+- Update changed files and remove files deleted upstream.
+- Detect local modifications before overwriting them.
+- Preview changes without modifying the project.
+- Reproduce a previous synchronization with `--locked`.
+- Fetch only the required commits and file contents, without a full clone.
+- Preserve symbolic links where the platform supports them.
+
+## Requirements
+
+- Rust 1.100.1 or newer to build from source.
+- Git available on `PATH` at runtime.
+
+## Build and install
+
+Build the executable from the repository root:
+
+```shell
+cargo build --release
+```
+
+The resulting executable is `target/release/git-inter` on Unix-like systems
+and `target\release\git-inter.exe` on Windows.
+
+To install it with Cargo:
+
+```shell
+cargo install --path apps/cli
+```
+
+When `git-inter` is on `PATH`, Git exposes it as `git inter`. The executable
+can also be invoked directly as `git-inter`.
+
+## Quick start
+
+Register a source that follows the `main` branch:
+
+```shell
+git inter source core https://github.com/<User>/<Repository> main
+```
+
+Map a file from that source into the current project:
+
+```shell
+git inter artifact core README.md vendor/core/README.md
+```
+
+Synchronize the configured artifacts:
+
+```shell
+git inter sync
+```
+
+These commands create or update `.gitinter` and record the synchronized commit
+in `.gitinter.lock`. Both files are intended to be committed to the project’s
+repository. The default `.git-inter/cache` directory is local working state
+and should be ignored.
+
+## Sources
+
+A source has a project-local name, a repository URL or local path, and an
+optional revision:
+
+```shell
+git inter source <name> <repository> [branch] [commit]
+```
+
+Examples:
+
+```shell
+# Follow a branch.
+git inter source core https://github.com/Lampadion/Core main
+
+# Follow the remote HEAD by omitting the branch and commit.
+git inter source assets https://github.com/example/assets
+
+# Pin an exact commit. The branch is optional positional context in this form.
+git inter source docs https://github.com/example/docs main \
+  47ed5c41d4c0956293c3c6b7091f5ff0b96f996e
+```
+
+A full SHA-1 or SHA-256 commit ID takes precedence over the branch. A pinned
+source does not follow newer branch commits.
+
+Remove a source and all artifacts that reference it:
+
+```shell
+git inter source core --remove
+```
+
+This also removes the source’s lock entry. Files already synchronized into the
+project are left untouched.
+
+## Artifacts
+
+An artifact references an existing source and maps a repository path to a
+project path:
+
+```shell
+git inter artifact <source-name> <source-path> <target-path>
+```
+
+Examples:
+
+```shell
+# Import one file to an exact local file path.
+git inter artifact core README.md vendor/core/README.md
+
+# Import a directory into a local directory.
+git inter artifact core assets/icons assets/icons
+
+# Import the whole repository tree; an empty source path selects its root.
+git inter artifact core "" vendor/core
+```
+
+The source must be registered before adding its artifacts. Target paths must
+stay inside the project and must not overlap other artifact targets.
+
+Remove an artifact by repeating its source name and both paths:
+
+```shell
+git inter artifact core README.md vendor/core/README.md --remove
+```
+
+Removal requires an exact match after path normalization. It does not remove
+the source or files already present in the project.
+
+## Synchronization
+
+Synchronize every configured source:
+
+```shell
+git inter sync
+```
+
+Synchronize only selected sources:
+
+```shell
+git inter sync core assets
+```
+
+For an unpinned source, Inter resolves its configured branch or tag, or the
+remote `HEAD` when neither is specified. It then updates the local artifacts
+and writes the resolved commit to the lock file. A pinned source always uses
+its configured commit.
+
+Preview the plan without writing files or changing the lock file:
+
+```shell
+git inter sync --dry-run
+```
+
+Use only commits already recorded in the lock file:
+
+```shell
+git inter sync --locked
+```
+
+Every selected source must already have a lock entry. After adding a source,
+run `git inter sync <source-name>` once before using `--locked` for it.
+
+## Conflict policies
+
+Inter compares the upstream state, the previously synchronized state, and the
+local files. The default `reject` policy prevents local modifications from
+being overwritten silently.
+
+| Policy | Behavior when a local file has been modified |
+| --- | --- |
+| `reject` | Abort before writing anything and report the conflicts. |
+| `preserve` | Keep the local file and continue with other changes. |
+| `overwrite` | Replace the local file with the upstream version. |
+
+Override the configured policy for one run:
+
+```shell
+git inter sync --on-conflict preserve
+```
+
+The policy can also be set globally or for an individual artifact in the
+configuration file.
+
+## Configuration
+
+The default configuration file is `.gitinter`. Its directory is treated as the
+project root. The syntax follows Git’s configuration style:
+
+```ini
+[settings]
+  on_conflict = reject
+  backend = objects
+  cache_dir = .git-inter/cache
+
+[source "core"]
+  repository = "https://github.com/Lampadion/Core"
+  branch = "main"
+
+[source "docs"]
+  repository = "https://github.com/example/docs"
+  commit = "47ed5c41d4c0956293c3c6b7091f5ff0b96f996e"
+
+[artifact "core"]
+  source = "assets/icons"
+  target = "assets/icons"
+  on_conflict = preserve
+
+[artifact "docs"]
+  source = "README.md"
+  target = "vendor/docs/README.md"
+```
+
+The `[settings]` section is optional:
+
+- `on_conflict`: `reject`, `preserve`, or `overwrite`; defaults to `reject`.
+- `backend`: `objects` or `sparse-checkout`; defaults to `objects`.
+- `cache_dir`: repository cache location; defaults to `.git-inter/cache`.
+
+In an `[artifact]` section, the subsection is the source name, `source` is the
+path inside that repository, and `target` is the destination in the project.
+An empty `source` selects the complete repository tree. `on_conflict` is an
+optional per-artifact override.
+
+Use another configuration or lock location when needed:
+
+```shell
+git inter --config path/to/config --lock path/to/config.lock sync
+```
+
+Global options must precede the subcommand. Add `--verbose` for debug output.
+
+## Content backends
+
+The default `objects` backend lists selected paths and downloads the required
+Git blobs in batches. The alternative `sparse-checkout` backend materializes
+selected paths in a temporary work tree and copies them into the project.
+
+Select a backend for one run:
+
+```shell
+git inter sync --backend sparse-checkout
+```
+
+Override the cache directory for one run:
+
+```shell
+git inter sync --cache-dir .cache/inter
+```
+
+## Command reference
+
+```text
+git inter source <name> <repository> [branch] [commit]
+git inter source <name> --remove
+git inter artifact <source-name> <source-path> <target-path>
+git inter artifact <source-name> <source-path> <target-path> --remove
+git inter sync [sources...] [--locked] [--dry-run]
+               [--on-conflict <policy>] [--backend <backend>]
+               [--cache-dir <path>]
+```
+
+## Development
+
+Run the test suite and strict lint checks:
+
+```shell
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+## License
+
+Inter is available under the MPL-2.0 License.

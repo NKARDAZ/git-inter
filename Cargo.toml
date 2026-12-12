@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["apps/cli", "crates/core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MPL-2.0"
+
+[workspace.dependencies]
+git-inter-core = { path = "crates/core" }
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = { version = "0.11.13", default-features = false }
+log = "0.4.35"
+sha1 = "0.11.0"
+sha2 = "0.11.0"
+thiserror = "2.0.21"
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes_without_reason = "deny"
+indexing_slicing = "warn"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+debug = false
+incremental = false
+debug-assertions = false

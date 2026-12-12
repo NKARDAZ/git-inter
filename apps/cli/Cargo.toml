@@ -1,0 +1,23 @@
+[package]
+name = "git-inter-cli"
+description = "Command line interface of git-inter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "git-inter"
+path = "src/main.rs"
+
+[dependencies]
+git-inter-core.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
