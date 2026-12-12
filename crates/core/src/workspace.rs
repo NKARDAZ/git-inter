@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::git::{EntryKind, hash_local_file};
 use crate::object::{HashAlgo, ObjectId, blob_id, blob_id_from_reader};
 use crate::paths;
 
@@ -18,10 +19,24 @@ use crate::paths;
 pub enum LocalState {
 	/// Nothing exists at the path.
 	Missing,
-	/// A file or symlink exists; the id is the git blob id of its content.
-	Entry(ObjectId),
+	/// A file or symlink exists, including its kind and executable mode.
+	Entry(LocalEntry),
 	/// A directory (or another non-file entry) occupies the path, or a parent is not a directory.
 	Blocked,
+}
+
+/// A local file or symlink in the same representation as an upstream tree entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEntry {
+	pub kind: EntryKind,
+	pub id: ObjectId,
+}
+
+impl LocalEntry {
+	/// Whether this entry has exactly the same content, kind and mode as `entry`.
+	pub fn matches(&self, entry: &crate::git::TreeEntry) -> bool {
+		self.id == entry.id && self.kind == entry.kind
+	}
 }
 
 /// Returns the raw bytes of an OS string (lossy on platforms without a byte representation).
@@ -46,6 +61,11 @@ pub struct Workspace {
 impl Workspace {
 	pub fn new(root: PathBuf) -> Self {
 		Self { root }
+	}
+
+	/// Project root used for recovery journals and Git attribute lookup.
+	pub fn root(&self) -> &Path {
+		&self.root
 	}
 
 	fn resolve(&self, rel: &str) -> PathBuf {
@@ -86,7 +106,7 @@ impl Workspace {
 			Err(error) => return Err(Error::io(&path)(error)),
 		};
 
-		inspect_entry(&path, &metadata, algo)
+		inspect_entry(&self.root, rel, &path, &metadata, algo)
 	}
 
 	/// Creates the parent directories of `rel` and returns the destination path.
@@ -116,9 +136,9 @@ impl Workspace {
 			.map_err(Error::io(&temporary))?;
 		let result = fill(&mut file)
 			.and_then(|()| file.sync_all().map_err(Error::io(&temporary)))
-			.and_then(|()| set_mode(&temporary, executable))
-			.and_then(|()| fs::rename(&temporary, &destination).map_err(Error::io(&destination)));
+			.and_then(|()| set_mode(&temporary, executable));
 		drop(file);
+		let result = result.and_then(|()| replace_file(&temporary, &destination));
 
 		if result.is_err() {
 			discard(&temporary);
@@ -163,6 +183,11 @@ impl Workspace {
 		}
 
 		self.prune_empty_directories(paths::parent(rel), prune_within)
+	}
+
+	/// Prunes empty parents after recovery without crossing the project root.
+	pub fn prune_empty_parents(&self, rel: &str) -> Result<()> {
+		self.prune_empty_directories(paths::parent(rel), "")
 	}
 
 	fn prune_empty_directories(&self, start: &str, prune_within: &str) -> Result<()> {
@@ -217,20 +242,66 @@ fn remove_empty_directory(directory: &Path) -> Result<bool> {
 	}
 }
 
-fn inspect_entry(path: &Path, metadata: &fs::Metadata, algo: HashAlgo) -> Result<LocalState> {
+fn inspect_entry(
+	root: &Path,
+	rel: &str,
+	path: &Path,
+	metadata: &fs::Metadata,
+	algo: HashAlgo,
+) -> Result<LocalState> {
 	if metadata.is_symlink() {
 		let target = fs::read_link(path).map_err(Error::io(path))?;
-		return Ok(LocalState::Entry(blob_id(
-			algo,
-			&os_str_bytes(target.as_os_str()),
-		)));
+		return Ok(LocalState::Entry(LocalEntry {
+			kind: EntryKind::Symlink,
+			id: blob_id(algo, &os_str_bytes(target.as_os_str())),
+		}));
 	}
 	if metadata.is_file() {
-		let file = File::open(path).map_err(Error::io(path))?;
-		let id = blob_id_from_reader(algo, file, metadata.len()).map_err(Error::io(path))?;
-		return Ok(LocalState::Entry(id));
+		let id = match hash_local_file(root, rel, path, algo) {
+			Ok(id) => id,
+			Err(error) => {
+				log::warn!(
+					"cannot apply Git clean filters to '{}': {error}; comparing raw content",
+					path.display()
+				);
+				let file = File::open(path).map_err(Error::io(path))?;
+				blob_id_from_reader(algo, file, metadata.len()).map_err(Error::io(path))?
+			}
+		};
+		return Ok(LocalState::Entry(LocalEntry {
+			kind: EntryKind::File {
+				executable: is_executable(metadata),
+			},
+			id,
+		}));
 	}
 	Ok(LocalState::Blocked)
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+	use std::os::unix::fs::PermissionsExt;
+	metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &fs::Metadata) -> bool {
+	false
+}
+
+#[cfg(windows)]
+fn replace_file(temporary: &Path, destination: &Path) -> Result<()> {
+	match fs::remove_file(destination) {
+		Ok(()) => {}
+		Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+		Err(error) => return Err(Error::io(destination)(error)),
+	}
+	fs::rename(temporary, destination).map_err(Error::io(destination))
+}
+
+#[cfg(not(windows))]
+fn replace_file(temporary: &Path, destination: &Path) -> Result<()> {
+	fs::rename(temporary, destination).map_err(Error::io(destination))
 }
 
 fn temporary_sibling(destination: &Path) -> PathBuf {
@@ -289,7 +360,10 @@ mod tests {
 			.unwrap();
 		assert_eq!(
 			ws.inspect("a/b.txt", SHA1).unwrap(),
-			LocalState::Entry(blob_id(SHA1, b"hello\n"))
+			LocalState::Entry(LocalEntry {
+				kind: EntryKind::File { executable: false },
+				id: blob_id(SHA1, b"hello\n"),
+			})
 		);
 		assert_eq!(ws.inspect("a", SHA1).unwrap(), LocalState::Blocked);
 		assert_eq!(ws.inspect("a/b.txt/c", SHA1).unwrap(), LocalState::Blocked);

@@ -157,9 +157,11 @@ pub fn remove_source(
 	write_atomic(config_path, &updated)?;
 
 	let mut lock = Lock::load(lock_path)?;
-	if lock.sources.remove(source_name).is_some() {
-		lock.save(lock_path)?;
-	}
+	lock.sources.remove(source_name);
+	lock
+		.artifacts
+		.retain(|key, _| key.split('\u{1f}').next() != Some(source_name));
+	lock.save(lock_path)?;
 	Ok(RemoveSourceOutcome { artifacts_removed })
 }
 

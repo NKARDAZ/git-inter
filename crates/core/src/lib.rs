@@ -17,6 +17,7 @@ pub mod edit;
 pub mod error;
 pub mod git;
 pub mod gitconfig;
+pub mod journal;
 pub mod lock;
 pub mod object;
 pub mod paths;

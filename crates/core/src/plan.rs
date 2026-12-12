@@ -142,8 +142,8 @@ fn plan_upstream_entry(
 		LocalState::Missing => plan
 			.writes
 			.push(planned_write(entry, local, WriteKind::Create)),
-		LocalState::Entry(id) if *id == entry.id => plan.unchanged += 1,
-		LocalState::Entry(id) => plan_changed_entry(spec, plan, local, entry, (base_id, id)),
+		LocalState::Entry(current) if current.matches(entry) => plan.unchanged += 1,
+		LocalState::Entry(current) => plan_changed_entry(spec, plan, local, entry, (base_id, current)),
 		LocalState::Blocked if spec.policy == ConflictPolicy::Overwrite => {
 			return Err(Error::PathBlocked(local.to_owned()));
 		}
@@ -159,9 +159,9 @@ fn plan_changed_entry(
 	plan: &mut ArtifactPlan,
 	local: &str,
 	entry: &TreeEntry,
-	ids: (Option<&ObjectId>, &ObjectId),
+	ids: (Option<&ObjectId>, &crate::workspace::LocalEntry),
 ) {
-	if ids.0 == Some(ids.1) {
+	if ids.0 == Some(&ids.1.id) && ids.1.kind == entry.kind {
 		plan
 			.writes
 			.push(planned_write(entry, local, WriteKind::Update));
@@ -186,7 +186,9 @@ fn plan_removed_entry(
 ) {
 	match state {
 		LocalState::Missing => {}
-		LocalState::Entry(id) if id == base_entry.id => plan.deletes.push(local.to_owned()),
+		LocalState::Entry(current) if current.matches(base_entry) => {
+			plan.deletes.push(local.to_owned());
+		}
 		LocalState::Entry(_) => {
 			if matches!(
 				plan.decide(spec.policy, local, REASON_DELETED_UPSTREAM),
@@ -397,6 +399,24 @@ mod tests {
 			overwrite.deletes,
 			vec!["vendor/edited.txt", "vendor/gone.txt"]
 		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn updates_executable_mode_even_when_content_is_unchanged() {
+		let fx = Fixture::new();
+		fx.put("vendor/a.txt", "same");
+		let base = [entry("src/a.txt", "same")];
+		let upstream = [TreeEntry {
+			kind: EntryKind::File { executable: true },
+			..entry("src/a.txt", "same")
+		}];
+		let plan = fx
+			.plan(ConflictPolicy::Reject, &upstream, Some(&base))
+			.unwrap();
+		assert_eq!(plan.writes.len(), 1);
+		assert_eq!(plan.writes.first().unwrap().kind, WriteKind::Update);
+		assert!(plan.rejected.is_empty());
 	}
 
 	#[test]

@@ -14,7 +14,8 @@ use crate::backend::{ContentProvider, ObjectsProvider, SparseProvider};
 use crate::config::{Artifact, Backend, Config, ConflictPolicy, Source};
 use crate::error::{Error, Result};
 use crate::git::{EntryKind, GitRepo, TreeEntry};
-use crate::lock::Lock;
+use crate::journal::{ActiveJournal, Journal};
+use crate::lock::{Lock, artifact_key};
 use crate::object::ObjectId;
 use crate::plan::{ArtifactPlan, ArtifactSpec, PlannedWrite, WriteKind, plan_artifact};
 use crate::workspace::Workspace;
@@ -80,11 +81,12 @@ struct Context<'cfg, 'lock> {
 
 /// Runs a synchronization.
 pub fn run(options: &SyncOptions) -> Result<SyncReport> {
+	let root = project_root(&options.config_path);
+	Journal::recover_interrupted(&root, &options.lock_path)?;
 	let config = Config::load(&options.config_path)?;
 	let mut lock = Lock::load(&options.lock_path)?;
 	let selected = select_sources(&config, &options.sources)?;
 
-	let root = project_root(&options.config_path);
 	let cache_dir = match options
 		.cache_dir
 		.as_ref()
@@ -144,11 +146,82 @@ pub fn run(options: &SyncOptions) -> Result<SyncReport> {
 		return Ok(report);
 	}
 
-	for source in &prepared {
-		apply_source(backend, &workspace, source)?;
+	let journal = Journal::begin(workspace.root(), &options.lock_path)?;
+	save_journal_paths(&journal, &prepared)?;
+	journal.save_lock()?;
+	let journal = journal.activate()?;
+	let result = apply_all(&mut ApplyContext {
+		backend,
+		workspace: &workspace,
+		prepared: &prepared,
+		journal: &journal,
+		lock: &mut lock,
+		options,
+		config: &config,
+	});
+	match result {
+		Ok(()) => journal.commit()?,
+		Err(error) => {
+			journal.rollback()?;
+			return Err(error);
+		}
+	}
+
+	log::info!("done: {}", describe(&report));
+	Ok(report)
+}
+
+fn save_journal_paths(journal: &Journal, prepared: &[PreparedSource<'_>]) -> Result<()> {
+	for source in prepared {
+		for prepared_artifact in &source.artifacts {
+			save_artifact_paths(journal, &prepared_artifact.plan)?;
+		}
+	}
+	Ok(())
+}
+
+fn save_artifact_paths(journal: &Journal, plan: &ArtifactPlan) -> Result<()> {
+	for write in &plan.writes {
+		journal.save_project_path(&write.local)?;
+	}
+	for local in &plan.deletes {
+		journal.save_project_path(local)?;
+	}
+	Ok(())
+}
+
+struct ApplyContext<'a> {
+	backend: Backend,
+	workspace: &'a Workspace,
+	prepared: &'a [PreparedSource<'a>],
+	journal: &'a ActiveJournal,
+	lock: &'a mut Lock,
+	options: &'a SyncOptions,
+	config: &'a Config,
+}
+
+fn apply_all(context: &mut ApplyContext<'_>) -> Result<()> {
+	let ApplyContext {
+		backend,
+		workspace,
+		prepared,
+		journal,
+		lock,
+		options,
+		config,
+	} = context;
+	for source in prepared.iter() {
+		apply_source(*backend, workspace, source, journal)?;
 		lock
 			.sources
 			.insert(source.name.to_owned(), source.commit.clone());
+		for prepared_artifact in &source.artifacts {
+			let artifact = prepared_artifact.artifact;
+			lock.artifacts.insert(
+				artifact_key(source.name, &artifact.remote, &artifact.local),
+				source.commit.clone(),
+			);
+		}
 		lock.save(&options.lock_path)?;
 	}
 
@@ -156,11 +229,14 @@ pub fn run(options: &SyncOptions) -> Result<SyncReport> {
 		lock
 			.sources
 			.retain(|name, _| config.sources.contains_key(name));
+		let valid: std::collections::BTreeSet<String> = config
+			.artifacts
+			.iter()
+			.map(|artifact| artifact_key(&artifact.source, &artifact.remote, &artifact.local))
+			.collect();
+		lock.artifacts.retain(|key, _| valid.contains(key));
 	}
-	lock.save(&options.lock_path)?;
-
-	log::info!("done: {}", describe(&report));
-	Ok(report)
+	lock.save(&options.lock_path)
 }
 
 fn describe(report: &SyncReport) -> String {
@@ -248,24 +324,24 @@ fn prepare_source<'cfg>(
 	let commit = resolve_commit(&repo, name, source, locked_commit, context.locked)?;
 	log::info!("{name}: target commit {commit}");
 
-	let base = match locked_commit {
-		Some(previous) if *previous == commit => Some(previous),
-		Some(previous) => match repo.ensure_commit(previous) {
-			Ok(()) => Some(previous),
-			Err(error) => {
-				log::warn!(
-					"{name}: previously synced commit {previous} is unavailable ({error}); \
-                     upstream removals cannot be detected and differing local files count as modified"
-				);
-				None
-			}
-		},
-		None => None,
-	};
-
 	let mut artifacts = Vec::new();
 	for artifact in context.config.artifacts_of(name) {
 		let upstream = repo.list_tree(&commit, &artifact.remote)?;
+		let key = artifact_key(name, &artifact.remote, &artifact.local);
+		let base = match context.lock.artifacts.get(&key) {
+			Some(previous) if *previous == commit => Some(previous),
+			Some(previous) => match repo.ensure_commit(previous) {
+				Ok(()) => Some(previous),
+				Err(error) => {
+					log::warn!(
+						"{name}: previously synced commit {previous} is unavailable ({error}); \
+                         upstream removals cannot be detected and differing local files count as modified"
+					);
+					None
+				}
+			},
+			None => None,
+		};
 		let base_entries: Option<Vec<TreeEntry>> = match base {
 			Some(previous) if *previous == commit => Some(upstream.clone()),
 			Some(previous) => Some(repo.list_tree(previous, &artifact.remote)?),
@@ -336,14 +412,21 @@ fn apply_source(
 	backend: Backend,
 	workspace: &Workspace,
 	source: &PreparedSource<'_>,
+	journal: &ActiveJournal,
 ) -> Result<()> {
 	log::info!("{}: applying changes", source.name);
 	match backend {
-		Backend::Objects => apply_with(workspace, &mut ObjectsProvider::new(&source.repo), source),
+		Backend::Objects => apply_with(
+			workspace,
+			&mut ObjectsProvider::new(&source.repo),
+			source,
+			journal,
+		),
 		Backend::SparseCheckout => apply_with(
 			workspace,
 			&mut SparseProvider::new(&source.repo, &source.commit),
 			source,
+			journal,
 		),
 	}
 }
@@ -352,6 +435,7 @@ fn apply_with<P: ContentProvider>(
 	workspace: &Workspace,
 	provider: &mut P,
 	source: &PreparedSource<'_>,
+	journal: &ActiveJournal,
 ) -> Result<()> {
 	let entries: Vec<&TreeEntry> = source
 		.artifacts
@@ -364,6 +448,7 @@ fn apply_with<P: ContentProvider>(
 
 	for prepared in &source.artifacts {
 		for write in &prepared.plan.writes {
+			journal.prepare_project_path(&write.local)?;
 			write_entry(workspace, provider, write)?;
 			log::info!("{} {}", verb(write.kind), write.local);
 		}

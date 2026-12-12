@@ -218,7 +218,6 @@ dependencies = [
  "env_logger",
  "git-inter-core",
  "log",
- "tempfile",
 ]
 
 [[package]]

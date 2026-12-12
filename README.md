@@ -9,13 +9,22 @@ directory from that source to a local path. Inter records synchronized commits
 in a lock file so that updates are reproducible and upstream changes can be
 compared with the local state.
 
+> ⚠️ DISCLAIMER
+> 
+> The code of this experiment was created entirely by Claude × Kimi.
+
 ## Features
 
 - Import individual files, directories, or complete repository trees.
 - Follow a branch or tag, use the remote `HEAD`, or pin an exact commit.
 - Synchronize multiple repositories through one configuration.
 - Update changed files and remove files deleted upstream.
-- Detect local modifications before overwriting them.
+- Detect local modifications before overwriting them, including file type and
+  executable-mode changes.
+- Account for Git clean filters, line endings, and working-tree encodings when
+  comparing files.
+- Roll back failed synchronization and recover interrupted operations on the
+  next run.
 - Preview changes without modifying the project.
 - Reproduce a previous synchronization with `--locked`.
 - Fetch only the required commits and file contents, without a full clone.
@@ -194,6 +203,38 @@ git inter sync --on-conflict preserve
 
 The policy can also be set globally or for an individual artifact in the
 configuration file.
+
+## Recovery and content semantics
+
+See also the [detailed English](docs/synchronization.en-US.md) and
+[Russian](docs/synchronization.ru-RU.md) documentation.
+
+Inter writes upstream blob contents without applying smudge filters or
+line-ending conversion. When comparing a local regular file, it uses
+`git hash-object --path` with the project's Git attributes, so clean filters,
+CRLF/LF conversion, and `working-tree-encoding` do not create false local
+modifications. If Git cannot apply these filters, Inter logs a warning and falls
+back to comparing raw content.
+
+Before applying changes, Inter saves affected files and the lock file in
+`.git-inter/journal.preparing`, then activates the journal as
+`.git-inter/journal.active`. An ordinary failure rolls the operation back. After
+an abrupt process termination, the next `sync` restores the saved state before
+reading the lock file. Do not run multiple Inter processes in the same project
+concurrently, and do not delete an active journal before recovery.
+
+The lock file records both the resolved source commit and a separate base commit
+for every exact `source + remote + target` artifact mapping. Adding or changing
+an artifact therefore starts with no previous base instead of inheriting another
+artifact's history. Older lock files remain readable and gain artifact entries
+on their next successful synchronization.
+
+For portable and safe configurations, Inter rejects `..`, `.git` aliases,
+alternate data streams, reserved Windows device names, and trailing dots or
+spaces in path components. Artifact target overlap checks are case-insensitive.
+Executable bits are preserved on Unix; Windows has no equivalent executable
+mode. On platforms without symbolic-link support, links are written as regular
+files containing the target text, matching Git's `core.symlinks=false` behavior.
 
 ## Configuration
 

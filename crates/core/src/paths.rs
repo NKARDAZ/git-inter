@@ -13,13 +13,45 @@ fn invalid(path: &str, reason: &'static str) -> Error {
 }
 
 fn check_component(whole: &str, component: &str) -> Result<()> {
-	if component.eq_ignore_ascii_case(".git") {
-		return Err(invalid(whole, "'.git' components are not allowed"));
-	}
 	if component.chars().any(char::is_control) {
 		return Err(invalid(whole, "control characters are not allowed"));
 	}
+	if component.contains(':') {
+		return Err(invalid(whole, "alternate data streams are not allowed"));
+	}
+	let trimmed = component.trim_end_matches([' ', '.']);
+	if trimmed.is_empty() {
+		return Err(invalid(
+			whole,
+			"empty Windows path components are not allowed",
+		));
+	}
+	if trimmed != component {
+		return Err(invalid(whole, "trailing dots and spaces are not allowed"));
+	}
+	let stem = trimmed.split('.').next().unwrap_or(trimmed);
+	let git_alias = trimmed
+		.get(..4)
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case("git~"))
+		&& trimmed
+			.get(4..)
+			.is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()));
+	if trimmed.eq_ignore_ascii_case(".git") || git_alias || is_windows_device_name(stem) {
+		return Err(invalid(
+			whole,
+			"reserved Windows path components are not allowed",
+		));
+	}
 	Ok(())
+}
+
+fn is_windows_device_name(stem: &str) -> bool {
+	let upper = stem.to_ascii_uppercase();
+	matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+		|| upper
+			.strip_prefix("COM")
+			.or_else(|| upper.strip_prefix("LPT"))
+			.is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
 }
 
 fn normalize(raw: &str) -> Result<String> {
@@ -110,8 +142,11 @@ pub fn parent(path: &str) -> &str {
 }
 
 /// Returns `true` when two local roots are equal or one contains the other.
+/// Case is folded because artifact targets must also be safe on case-insensitive filesystems.
 pub fn overlaps(a: &str, b: &str) -> bool {
-	is_under(a, b) || is_under(b, a)
+	let a = a.to_lowercase();
+	let b = b.to_lowercase();
+	is_under(&a, &b) || is_under(&b, &a)
 }
 
 #[cfg(test)]
@@ -125,7 +160,14 @@ mod tests {
 		assert_eq!(normalize_remote(".").unwrap(), "");
 		assert!(normalize_remote("a/../b").is_err());
 		assert!(normalize_remote("a/.GIT/hooks").is_err());
+		assert!(normalize_remote("a/git~1/hooks").is_err());
 		assert!(normalize_remote("a\nb").is_err());
+		assert!(normalize_remote("a/file:stream").is_err());
+		assert!(normalize_remote("a/name.").is_err());
+		assert!(normalize_remote("a/name ").is_err());
+		assert!(normalize_remote("a/CON.txt").is_err());
+		assert!(normalize_remote("a/com1").is_err());
+		assert!(normalize_remote("a/communication").is_ok());
 	}
 
 	#[test]
@@ -157,6 +199,8 @@ mod tests {
 		assert!(overlaps("a", "a/b"));
 		assert!(overlaps("a/b", "a"));
 		assert!(overlaps("", "a"));
+		assert!(overlaps("Vendor/UI", "vendor/ui"));
+		assert!(overlaps("Vendor", "vendor/ui"));
 		assert!(!overlaps("a", "ab"));
 	}
 

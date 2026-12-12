@@ -371,6 +371,26 @@ fn run_command(mut command: Command, label: &str, input: Option<&[u8]>) -> Resul
 	Ok(output.stdout)
 }
 
+/// Hashes a project file as Git would hash it on check-in, using the source repository's
+/// object format. Attribute lookup is rooted at the project, not at the cache repository.
+pub fn hash_local_file(root: &Path, rel: &str, path: &Path, algo: HashAlgo) -> Result<ObjectId> {
+	let mut command = Command::new("git");
+	command
+		.arg("--git-dir")
+		.arg(root.join(".git"))
+		.arg("--work-tree")
+		.arg(root)
+		.args([
+			"-c",
+			&format!("extensions.objectformat={}", algo.git_name()),
+		])
+		.args(["hash-object", "--path"])
+		.arg(rel)
+		.arg(path);
+	let output = run_command(command, "hash-object", None)?;
+	ObjectId::parse(&String::from_utf8_lossy(&output))
+}
+
 /// Asks the remote which object format it uses; an empty repository is assumed to be SHA-1.
 fn detect_remote_algo(url: &str) -> Result<HashAlgo> {
 	for pattern in [Some("HEAD"), None] {
