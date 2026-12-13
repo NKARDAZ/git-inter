@@ -137,6 +137,72 @@ impl Workspace {
 		inspect_entry(&self.root, rel, &path, &metadata, algo)
 	}
 
+	/// Checks that a directory contains exactly the unmodified base entries below `rel`.
+	pub fn directory_matches_base(
+		&self,
+		rel: &str,
+		base: Option<&std::collections::BTreeMap<String, &crate::git::TreeEntry>>,
+		algo: HashAlgo,
+	) -> Result<bool> {
+		let Some(base) = base else {
+			return Ok(false);
+		};
+		let expected: std::collections::BTreeSet<&str> = base
+			.keys()
+			.map(String::as_str)
+			.filter(|path| paths::is_under(path, rel))
+			.collect();
+		if expected.is_empty() {
+			return Ok(false);
+		}
+		let mut actual = std::collections::BTreeSet::new();
+		if !self.collect_regular_entries(rel, &mut actual)? {
+			return Ok(false);
+		}
+		if actual.len() != expected.len()
+			|| !actual.iter().all(|path| expected.contains(path.as_str()))
+		{
+			return Ok(false);
+		}
+		for local in actual {
+			let Some(entry) = base.get(&local) else {
+				return Ok(false);
+			};
+			match self.inspect(&local, algo)? {
+				LocalState::Entry(current) if current.matches(entry) => {}
+				_ => return Ok(false),
+			}
+		}
+		Ok(true)
+	}
+
+	fn collect_regular_entries(
+		&self,
+		rel: &str,
+		output: &mut std::collections::BTreeSet<String>,
+	) -> Result<bool> {
+		let path = self.resolve(rel);
+		for entry in fs::read_dir(&path).map_err(Error::io(&path))? {
+			let entry = entry.map_err(Error::io(&path))?;
+			let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+				return Ok(false);
+			};
+			let child = paths::join(rel, &name);
+			if paths::check_repo_path(&child).is_err() {
+				return Ok(false);
+			}
+			let metadata = fs::symlink_metadata(entry.path()).map_err(Error::io(entry.path()))?;
+			if metadata.is_dir() && !metadata.is_symlink() {
+				if !self.collect_regular_entries(&child, output)? {
+					return Ok(false);
+				}
+			} else {
+				output.insert(child);
+			}
+		}
+		Ok(true)
+	}
+
 	/// Creates the parent directories of `rel` and returns the destination path.
 	fn prepare_destination(&self, rel: &str) -> Result<PathBuf> {
 		if self.parent_is_blocked(rel)? {

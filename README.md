@@ -78,7 +78,9 @@ git inter sync
 These commands create or update `.gitinter` and record the synchronized commit
 in `.gitinter.lock`. Both files are intended to be committed to the project’s
 repository. The default `.git-inter/cache` directory is local working state
-and should be ignored.
+and should be ignored. On Unix, journal files and directory updates are flushed
+before activation and completion; other platforms rely on filesystem rename and
+flush semantics.
 
 ## Sources
 
@@ -181,7 +183,9 @@ git inter sync --locked
 ```
 
 Every selected source must already have a lock entry. After adding a source,
-run `git inter sync <source-name>` once before using `--locked` for it.
+run `git inter sync <source-name>` once before using `--locked` for it. This
+mode does not resolve branches, but it may still fetch a missing locked commit
+or blob; it is not an offline-only mode.
 
 ## Conflict policies
 
@@ -214,7 +218,8 @@ line-ending conversion. The sparse backend uses a scratch checkout for path sele
 `git hash-object --path` with the project's Git attributes, so clean filters,
 CRLF/LF conversion, and `working-tree-encoding` do not create false local
 modifications. If Git cannot apply these filters, Inter logs a warning and falls
-back to comparing raw content.
+back to comparing raw content. Attributes come from the project's current working
+tree and index, not from the upstream commit.
 
 Before applying changes, Inter saves affected files, directory trees, and the lock file in
 `.git-inter/journal.preparing`, then activates the journal as

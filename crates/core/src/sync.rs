@@ -223,12 +223,7 @@ fn apply_all(context: &mut ApplyContext<'_>) -> Result<()> {
 		for prepared_artifact in &source.artifacts {
 			let artifact = prepared_artifact.artifact;
 			let key = artifact_key(source.name, &artifact.remote, &artifact.local);
-			update_artifact_lock(
-				lock,
-				key,
-				&source.commit,
-				prepared_artifact.plan.preserved.is_empty(),
-			);
+			lock.artifacts.insert(key, source.commit.clone());
 		}
 		lock.save(lock_path)?;
 	}
@@ -245,12 +240,6 @@ fn apply_all(context: &mut ApplyContext<'_>) -> Result<()> {
 		lock.artifacts.retain(|key, _| valid.contains(key));
 	}
 	lock.save(lock_path)
-}
-
-fn update_artifact_lock(lock: &mut Lock, key: String, commit: &ObjectId, advance: bool) {
-	if advance {
-		lock.artifacts.insert(key, commit.clone());
-	}
 }
 
 fn describe(report: &SyncReport) -> String {
@@ -468,13 +457,23 @@ fn apply_with<P: ContentProvider>(
 		provider.prepare(&entries)?;
 	}
 
+	let mut deletes: Vec<(&str, &str)> = source
+		.artifacts
+		.iter()
+		.flat_map(|prepared| {
+			prepared
+				.plan
+				.deletes
+				.iter()
+				.map(|path| (path.as_str(), prepared.artifact.local.as_str()))
+		})
+		.collect();
+	deletes.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
+	for (local, boundary) in deletes {
+		workspace.remove(local, boundary)?;
+		log::info!("delete {local}");
+	}
 	for prepared in &source.artifacts {
-		let mut deletes = prepared.plan.deletes.clone();
-		deletes.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
-		for local in deletes {
-			workspace.remove(&local, &prepared.artifact.local)?;
-			log::info!("delete {local}");
-		}
 		for write in &prepared.plan.writes {
 			journal.prepare_project_path(&write.local)?;
 			write_entry(workspace, provider, write)?;
@@ -636,7 +635,7 @@ mod tests {
 		run(&options).unwrap();
 		let lock = Lock::load(&fx.lock).unwrap();
 		let key = artifact_key("local", "", "vendor");
-		assert_ne!(lock.artifacts.get(&key), lock.sources.get("local"));
+		assert_eq!(lock.artifacts.get(&key), lock.sources.get("local"));
 		fs::remove_file(fx.remote.path().join("file.txt")).unwrap();
 		fx.commit("remove upstream");
 		run(&options).unwrap();
@@ -644,6 +643,27 @@ mod tests {
 			fs::read_to_string(fx.root.join("vendor/file.txt")).unwrap(),
 			"local"
 		);
+	}
+
+	#[test]
+	fn preserve_advances_base_without_repeating_completed_updates() {
+		let fx = Fixture::new();
+		run(&fx.options()).unwrap();
+		fs::write(fx.root.join("vendor/file.txt"), "local").unwrap();
+		fs::write(fx.remote.path().join("other.txt"), "other").unwrap();
+		fx.commit("add another file");
+		let mut options = fx.options();
+		options.on_conflict = Some(ConflictPolicy::Preserve);
+		run(&options).unwrap();
+		assert_eq!(
+			fs::read_to_string(fx.root.join("vendor/other.txt")).unwrap(),
+			"other"
+		);
+		let report = run(&options).unwrap();
+		assert_eq!(report.written, 0);
+		assert_eq!(report.deleted, 0);
+		assert_eq!(report.preserved, 1);
+		assert_eq!(report.unchanged, 1);
 	}
 
 	#[test]

@@ -141,9 +141,9 @@ fn plan_upstream_entry(
 	plan: &mut ArtifactPlan,
 	local: &str,
 	entry: &TreeEntry,
-	context: (Option<&TreeEntry>, &LocalState, bool),
+	context: (Option<&TreeEntry>, &LocalState, Option<&BTreeMap<String, &TreeEntry>>),
 ) -> Result<()> {
-	let (base_entry, state, base_has_related_path) = context;
+	let (base_entry, state, base) = context;
 	match state {
 		LocalState::Missing => plan
 			.writes
@@ -157,7 +157,7 @@ fn plan_upstream_entry(
 				.push(planned_write(entry, local, WriteKind::Overwrite));
 		}
 		LocalState::Blocked => {
-			if base_has_related_path {
+			if workspace.directory_matches_base(local, base, spec.algo)? {
 				plan.deletes.push(local.to_owned());
 				plan
 					.writes
@@ -213,14 +213,11 @@ fn plan_removed_entry(
 				plan.deletes.push(local.to_owned());
 			}
 		}
-		LocalState::Blocked if spec.policy == ConflictPolicy::Reject => {
-			plan.decide(spec.policy, local, REASON_BLOCKED);
-		}
 		LocalState::Blocked if spec.policy == ConflictPolicy::Overwrite => {
 			plan.deletes.push(local.to_owned());
 		}
 		LocalState::Blocked => {
-			log::warn!("{local}: removed upstream but replaced by a directory locally; leaving it");
+			plan.decide(spec.policy, local, REASON_BLOCKED);
 		}
 	}
 }
@@ -255,17 +252,12 @@ pub fn plan_artifact(
 
 	for (local, entry) in &upstream {
 		let state = workspace.inspect(local, spec.algo)?;
-		let base_has_related_path = base.as_ref().is_some_and(|entries| {
-			entries
-				.keys()
-				.any(|base_local| paths::is_under(base_local, local) || paths::is_under(local, base_local))
-		});
 		plan_upstream_entry(
 			spec,
 			&mut plan,
 			local,
 			entry,
-			(base_entry(local), &state, base_has_related_path),
+			(base_entry(local), &state, base.as_ref()),
 		)?;
 	}
 
@@ -472,6 +464,35 @@ mod tests {
 			.plan(ConflictPolicy::Reject, &upstream, Some(&base))
 			.unwrap();
 		assert_eq!(plan.writes.len(), usize::from(cfg!(unix)));
+		assert!(plan.rejected.is_empty());
+	}
+
+	#[test]
+	fn preserve_and_reject_protect_a_locally_changed_directory() {
+		let fx = Fixture::new();
+		fx.put("vendor/a.txt/local.txt", "local addition");
+		let base = [entry("src/a.txt/old.txt", "old")];
+		let upstream = [entry("src/a.txt", "file")];
+		for policy in [ConflictPolicy::Preserve, ConflictPolicy::Reject] {
+			let plan = fx.plan(policy, &upstream, Some(&base)).unwrap();
+			assert!(plan.deletes.is_empty());
+			assert!(plan.writes.is_empty());
+			assert_eq!(plan.preserved.len(), usize::from(policy == ConflictPolicy::Preserve));
+			assert_eq!(plan.rejected.len(), usize::from(policy == ConflictPolicy::Reject));
+		}
+	}
+
+	#[test]
+	fn replaces_an_unmodified_base_directory_during_a_type_transition() {
+		let fx = Fixture::new();
+		fx.put("vendor/a.txt/old.txt", "old");
+		let base = [entry("src/a.txt/old.txt", "old")];
+		let upstream = [entry("src/a.txt", "file")];
+		let plan = fx
+			.plan(ConflictPolicy::Reject, &upstream, Some(&base))
+			.unwrap();
+		assert_eq!(plan.deletes, vec!["vendor/a.txt"]);
+		assert_eq!(plan.writes.len(), 1);
 		assert!(plan.rejected.is_empty());
 	}
 

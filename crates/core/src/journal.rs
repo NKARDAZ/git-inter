@@ -5,11 +5,14 @@
 //! operation can therefore restore the exact previous state on the next invocation. Backups remain
 //! in the journal during restoration, making recovery itself repeatable after an interruption.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::paths;
 use crate::workspace::Workspace;
 
 const PREPARING_DIR: &str = ".git-inter/journal.preparing";
@@ -28,6 +31,7 @@ pub struct Journal {
 	root: PathBuf,
 	lock_path: PathBuf,
 	active: PathBuf,
+	saved_paths: RefCell<BTreeSet<String>>,
 }
 
 impl Journal {
@@ -48,31 +52,47 @@ impl Journal {
 			root: root.to_path_buf(),
 			lock_path: lock_path.to_path_buf(),
 			active: root.join(ACTIVE_DIR),
+			saved_paths: RefCell::new(BTreeSet::new()),
 		})
 	}
 
 	/// Saves the original state of a project path before modifying it.
 	pub fn save_project_path(&self, rel: &str) -> Result<()> {
-		let destination = self.root.join(PREPARING_DIR).join(FILES_DIR).join(rel);
-		if destination.join(MISSING_MARKER).is_file()
-			|| fs::symlink_metadata(&destination).is_ok()
-			|| destination
-				.parent()
-				.is_some_and(|parent| parent.join(MISSING_MARKER).is_file() || parent.is_file())
+		let mut saved_paths = self.saved_paths.borrow_mut();
+		if saved_paths
+			.iter()
+			.any(|saved| paths::is_under(rel, saved))
 		{
 			return Ok(());
 		}
+		let nested: Vec<String> = saved_paths
+			.iter()
+			.filter(|saved| paths::is_under(saved, rel))
+			.cloned()
+			.collect();
+		for path in &nested {
+			remove_path(&self.root.join(PREPARING_DIR).join(FILES_DIR).join(path))?;
+		}
+		for path in nested {
+			saved_paths.remove(&path);
+		}
+		drop(saved_paths);
+
+		let destination = self.root.join(PREPARING_DIR).join(FILES_DIR).join(rel);
 		let source = self.root.join(rel);
 		match fs::symlink_metadata(&source) {
 			Ok(_) => {}
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {
 				fs::create_dir_all(&destination).map_err(Error::io(&destination))?;
 				fs::write(destination.join(MISSING_MARKER), b"").map_err(Error::io(&destination))?;
+				self.saved_paths.borrow_mut().insert(rel.to_owned());
 				return Ok(());
 			}
 			Err(error) => return Err(Error::io(&source)(error)),
 		}
-		copy_path(&source, &destination)
+		copy_path(&source, &destination)?;
+		self.saved_paths.borrow_mut().insert(rel.to_owned());
+		Ok(())
 	}
 
 	/// Saves the original lock file before modifying it.
@@ -93,19 +113,20 @@ impl Journal {
 			if present { b"1" } else { b"0" },
 		)
 		.map_err(Error::io(preparing.join(LOCK_PRESENT)))?;
-		fs::write(
-			preparing.join(LOCK_PATH),
-			source.to_string_lossy().as_bytes(),
-		)
-		.map_err(Error::io(preparing.join(LOCK_PATH)))
+		fs::write(preparing.join(LOCK_PATH), path_bytes(&source))
+			.map_err(Error::io(preparing.join(LOCK_PATH)))
 	}
 
 	/// Makes the journal durable and starts the recoverable operation.
 	pub fn activate(self) -> Result<ActiveJournal> {
 		let preparing = self.root.join(PREPARING_DIR);
+		sync_directory(&preparing.join(FILES_DIR))?;
 		fs::write(preparing.join(COMPLETE_MARKER), b"").map_err(Error::io(&preparing))?;
+		sync_directory(&preparing)?;
+		sync_directory(&self.root.join(".git-inter"))?;
 		remove_directory(&self.active)?;
 		fs::rename(&preparing, &self.active).map_err(Error::io(&self.active))?;
+		sync_directory(&self.root.join(".git-inter"))?;
 		Ok(ActiveJournal {
 			workspace: self.workspace,
 			root: self.root,
@@ -134,6 +155,7 @@ impl ActiveJournal {
 	/// Marks the operation complete and removes its recovery data.
 	pub fn commit(mut self) -> Result<()> {
 		fs::write(self.active.join(COMMITTED_MARKER), b"").map_err(Error::io(&self.active))?;
+		sync_directory(&self.active)?;
 		self.finished = true;
 		match remove_directory(&self.active) {
 			Ok(()) => Ok(()),
@@ -195,8 +217,8 @@ fn recover_from(workspace: &Workspace, root: &Path, lock_path: &Path, active: &P
 	}
 	let lock = active.join(LOCK_FILE);
 	let present = fs::read(active.join(LOCK_PRESENT)).map_err(Error::io(active.join(LOCK_PRESENT)))?;
-	let destination = match fs::read_to_string(active.join(LOCK_PATH)) {
-		Ok(path) => PathBuf::from(path),
+	let destination = match fs::read(active.join(LOCK_PATH)) {
+		Ok(path) => path_from_bytes(&path),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => absolute_from(root, lock_path),
 		Err(error) => return Err(Error::io(active.join(LOCK_PATH))(error)),
 	};
@@ -260,6 +282,9 @@ fn copy_path(source: &Path, destination: &Path) -> Result<()> {
 			.map(drop)
 			.map_err(Error::io(source))?;
 		fs::set_permissions(destination, metadata.permissions()).map_err(Error::io(destination))?;
+		fs::File::open(destination)
+			.and_then(|file| file.sync_all())
+			.map_err(Error::io(destination))?;
 	} else if metadata.is_dir() {
 		if destination.join(MISSING_MARKER).is_file() {
 			fs::remove_file(destination.join(MISSING_MARKER)).map_err(Error::io(destination))?;
@@ -312,6 +337,18 @@ fn remove_directory(path: &Path) -> Result<()> {
 	}
 }
 
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<()> {
+	fs::File::open(path)
+		.and_then(|directory| directory.sync_all())
+		.map_err(Error::io(path))
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<()> {
+	Ok(())
+}
+
 fn absolute_from(root: &Path, path: &Path) -> PathBuf {
 	if path.is_absolute() {
 		path.to_path_buf()
@@ -321,15 +358,71 @@ fn absolute_from(root: &Path, path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+	use std::os::unix::ffi::OsStrExt;
+	path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+	use std::os::windows::ffi::OsStrExt;
+	path.as_os_str()
+		.encode_wide()
+		.flat_map(u16::to_le_bytes)
+		.collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+	path.as_os_str().to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+	use std::os::unix::ffi::OsStringExt;
+	PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(windows)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+	use std::os::windows::ffi::OsStringExt;
+	let wide: Vec<u16> = bytes
+		.chunks_exact(2)
+		.map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+		.collect();
+	PathBuf::from(std::ffi::OsString::from_wide(&wide))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+	PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[cfg(unix)]
 fn write_symlink(path: &Path, target: &Path) -> Result<()> {
 	std::os::unix::fs::symlink(target, path).map_err(Error::io(path))
 }
 
 #[cfg(windows)]
 fn write_symlink(path: &Path, target: &Path) -> Result<()> {
-	std::os::windows::fs::symlink_file(target, path)
+	use std::io::Write;
+
+	match std::os::windows::fs::symlink_file(target, path)
 		.or_else(|_| std::os::windows::fs::symlink_dir(target, path))
-		.map_err(Error::io(path))
+	{
+		Ok(()) => Ok(()),
+		Err(error) if error.raw_os_error() == Some(1314) => {
+			log::warn!(
+				"cannot restore a symbolic link at '{}': {error}; writing its target as a regular file",
+				path.display()
+			);
+			let mut file = fs::File::create(path).map_err(Error::io(path))?;
+			file
+				.write_all(target.as_os_str().to_string_lossy().as_bytes())
+				.map_err(Error::io(path))
+		}
+		Err(error) => Err(Error::io(path)(error)),
+	}
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -381,6 +474,27 @@ mod tests {
 		);
 		assert!(!root.join("vendor/new.txt").exists());
 		assert_eq!(fs::read_to_string(&lock).unwrap(), "old lock");
+	}
+
+	#[test]
+	fn rollback_restores_a_file_when_a_child_was_saved_first() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let lock = root.join("state.lock");
+		fs::write(root.join("node"), "original file").unwrap();
+		let journal = Journal::begin(root, &lock).unwrap();
+		journal.save_project_path("node/child").unwrap();
+		journal.save_project_path("node").unwrap();
+		journal.save_lock().unwrap();
+		let journal = journal.activate().unwrap();
+		fs::remove_file(root.join("node")).unwrap();
+		fs::create_dir(root.join("node")).unwrap();
+		fs::write(root.join("node/child"), "new child").unwrap();
+		journal.rollback().unwrap();
+		assert_eq!(
+			fs::read_to_string(root.join("node")).unwrap(),
+			"original file"
+		);
 	}
 
 	#[test]
@@ -448,6 +562,20 @@ mod tests {
 			fs::read_to_string(root.join("node")).unwrap(),
 			"original file"
 		);
+	}
+
+	#[test]
+	fn lock_paths_round_trip_without_text_conversion() {
+		let path = Path::new("state/custom.lock");
+		assert_eq!(path_from_bytes(&path_bytes(path)), path);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn non_utf8_lock_paths_round_trip() {
+		use std::os::unix::ffi::OsStringExt;
+		let path = PathBuf::from(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+		assert_eq!(path_from_bytes(&path_bytes(&path)), path);
 	}
 
 	#[test]
