@@ -168,7 +168,7 @@ remote `HEAD` when neither is specified. It then updates the local artifacts
 and writes the resolved commit to the lock file. A pinned source always uses
 its configured commit.
 
-Preview the plan without writing files or changing the lock file:
+Preview the plan without writing project files or changing the lock file. Resolving revisions may still create or update the local cache:
 
 ```shell
 git inter sync --dry-run
@@ -209,19 +209,16 @@ configuration file.
 See also the [detailed English](docs/synchronization.en-US.md) and
 [Russian](docs/synchronization.ru-RU.md) documentation.
 
-Inter writes upstream blob contents without applying smudge filters or
-line-ending conversion. When comparing a local regular file, it uses
+Both backends write upstream blob contents without applying smudge filters or
+line-ending conversion. The sparse backend uses a scratch checkout for path selection but reads the original blobs for output. When comparing a local regular file, it uses
 `git hash-object --path` with the project's Git attributes, so clean filters,
 CRLF/LF conversion, and `working-tree-encoding` do not create false local
 modifications. If Git cannot apply these filters, Inter logs a warning and falls
 back to comparing raw content.
 
-Before applying changes, Inter saves affected files and the lock file in
+Before applying changes, Inter saves affected files, directory trees, and the lock file in
 `.git-inter/journal.preparing`, then activates the journal as
-`.git-inter/journal.active`. An ordinary failure rolls the operation back. After
-an abrupt process termination, the next `sync` restores the saved state before
-reading the lock file. Do not run multiple Inter processes in the same project
-concurrently, and do not delete an active journal before recovery.
+`.git-inter/journal.active`. An ordinary failure rolls the operation back. Recovery keeps the saved copies until the complete state has been restored, so an interrupted recovery can be repeated safely. After an abrupt process termination, the next `sync` restores the saved state before reading the lock file. Do not run multiple Inter processes in the same project concurrently, and do not delete an active journal before recovery.
 
 The lock file records both the resolved source commit and a separate base commit
 for every exact `source + remote + target` artifact mapping. Adding or changing
@@ -230,11 +227,14 @@ artifact's history. Older lock files remain readable and gain artifact entries
 on their next successful synchronization.
 
 For portable and safe configurations, Inter rejects `..`, `.git` aliases,
-alternate data streams, reserved Windows device names, and trailing dots or
-spaces in path components. Artifact target overlap checks are case-insensitive.
-Executable bits are preserved on Unix; Windows has no equivalent executable
-mode. On platforms without symbolic-link support, links are written as regular
-files containing the target text, matching Git's `core.symlinks=false` behavior.
+alternate data streams, reserved Windows device names, trailing dots or spaces,
+and backslashes in repository paths. Artifact targets cannot use the internal
+`.git-inter` directory. Artifact target overlap checks are case-insensitive.
+Executable bits are preserved on Unix and ignored for local comparisons on
+Windows. Windows symbolic links are created when permitted; if the platform or
+privileges do not allow them, links are written as regular files containing the
+target text, matching Git's `core.symlinks=false` behavior. Non-UTF-8 repository
+paths and submodule entries are rejected rather than silently omitted.
 
 ## Configuration
 
@@ -248,7 +248,7 @@ project root. The syntax follows Git’s configuration style:
   cache_dir = .git-inter/cache
 
 [source "core"]
-  repository = "https://github.com/Lampadion/Core"
+  repository = "https://github.com/example/core"
   branch = "main"
 
 [source "docs"]
@@ -288,7 +288,7 @@ Global options must precede the subcommand. Add `--verbose` for debug output.
 
 The default `objects` backend lists selected paths and downloads the required
 Git blobs in batches. The alternative `sparse-checkout` backend materializes
-selected paths in a temporary work tree and copies them into the project.
+selected paths in a temporary work tree and reads their original blobs into the project.
 
 Select a backend for one run:
 

@@ -80,7 +80,7 @@ pub struct SyncArgs {
 	#[arg(long)]
 	pub locked: bool,
 
-	/// Show what would change without writing anything.
+	/// Show what would change without writing project files or the lock file; the cache may be updated.
 	#[arg(long)]
 	pub dry_run: bool,
 

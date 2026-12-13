@@ -33,10 +33,38 @@ pub struct LocalEntry {
 }
 
 impl LocalEntry {
-	/// Whether this entry has exactly the same content, kind and mode as `entry`.
+	/// Whether this entry has the same content and platform-representable kind as `entry`.
 	pub fn matches(&self, entry: &crate::git::TreeEntry) -> bool {
-		self.id == entry.id && self.kind == entry.kind
+		self.id == entry.id && kinds_match(self.kind, entry.kind)
 	}
+}
+
+fn kinds_match(local: EntryKind, upstream: EntryKind) -> bool {
+	match (local, upstream) {
+		(
+			EntryKind::File { executable: local },
+			EntryKind::File {
+				executable: upstream,
+			},
+		) => !cfg!(unix) || local == upstream,
+		(EntryKind::Symlink, EntryKind::Symlink) => true,
+		(EntryKind::File { .. }, EntryKind::Symlink) => cfg!(not(unix)),
+		_ => false,
+	}
+}
+
+/// Stable, portable directory name for a source cache.
+pub fn source_cache_name(name: &str) -> String {
+	let mut encoded = String::with_capacity(name.len() * 3);
+	for byte in name.bytes() {
+		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+			encoded.push(char::from(byte));
+		} else {
+			use std::fmt::Write as _;
+			let _ = write!(encoded, "%{byte:02X}");
+		}
+	}
+	encoded
 }
 
 /// Returns the raw bytes of an OS string (lossy on platforms without a byte representation).
@@ -165,19 +193,24 @@ impl Workspace {
 				Error::io(&destination)(error)
 			})
 		}
-		#[cfg(not(unix))]
+		#[cfg(windows)]
+		{
+			write_windows_symlink(self, rel, target)
+		}
+		#[cfg(not(any(unix, windows)))]
 		{
 			write_symlink_fallback(self, rel, target)
 		}
 	}
 
-	/// Removes a file or symlink and then prunes directories that became empty.
-	///
-	/// Pruning only happens inside `prune_within` and never touches the project root.
+	/// Removes a file, symlink or directory tree and prunes empty parents within the artifact.
 	pub fn remove(&self, rel: &str, prune_within: &str) -> Result<()> {
 		let path = self.resolve(rel);
-		match fs::remove_file(&path) {
-			Ok(()) => {}
+		match fs::symlink_metadata(&path) {
+			Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => {
+				fs::remove_dir_all(&path).map_err(Error::io(&path))?;
+			}
+			Ok(_) => fs::remove_file(&path).map_err(Error::io(&path))?,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
 			Err(error) => return Err(Error::io(&path)(error)),
 		}
@@ -215,6 +248,32 @@ fn parent_state(path: &Path) -> Result<ParentState> {
 		Ok(_) => Ok(ParentState::Blocked),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ParentState::Missing),
 		Err(error) => Err(Error::io(path)(error)),
+	}
+}
+
+#[cfg(windows)]
+fn write_windows_symlink(workspace: &Workspace, rel: &str, target: &[u8]) -> Result<()> {
+	use std::os::windows::ffi::OsStringExt;
+
+	let destination = workspace.prepare_destination(rel)?;
+	let temporary = temporary_sibling(&destination);
+	discard(&temporary);
+	let wide: Vec<u16> = String::from_utf8_lossy(target).encode_utf16().collect();
+	let target = std::ffi::OsString::from_wide(&wide);
+	let result = std::os::windows::fs::symlink_file(&target, &temporary)
+		.or_else(|_| std::os::windows::fs::symlink_dir(&target, &temporary));
+	match result {
+		Ok(()) => fs::rename(&temporary, &destination).map_err(|error| {
+			discard(&temporary);
+			Error::io(&destination)(error)
+		}),
+		Err(error) if error.raw_os_error() == Some(1314) => {
+			log::warn!(
+				"cannot create a symbolic link at '{rel}': {error}; writing its target as a regular file"
+			);
+			write_symlink_fallback(workspace, rel, target.to_string_lossy().as_bytes())
+		}
+		Err(error) => Err(Error::io(&temporary)(error)),
 	}
 }
 
@@ -291,11 +350,6 @@ fn is_executable(_metadata: &fs::Metadata) -> bool {
 
 #[cfg(windows)]
 fn replace_file(temporary: &Path, destination: &Path) -> Result<()> {
-	match fs::remove_file(destination) {
-		Ok(()) => {}
-		Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-		Err(error) => return Err(Error::io(destination)(error)),
-	}
 	fs::rename(temporary, destination).map_err(Error::io(destination))
 }
 
@@ -342,6 +396,32 @@ mod tests {
 	use std::io::Write;
 
 	const SHA1: HashAlgo = HashAlgo::Sha1;
+
+	#[test]
+	fn source_cache_names_are_portable_and_distinct() {
+		assert_eq!(source_cache_name("Core"), "Core");
+		assert_eq!(source_cache_name("another source"), "another%20source");
+		assert_ne!(source_cache_name("a b"), source_cache_name("a%20b"));
+	}
+
+	#[test]
+	fn windows_executable_and_symlink_fallbacks_match_upstream() {
+		let file = LocalEntry {
+			kind: EntryKind::File { executable: false },
+			id: blob_id(SHA1, b"target"),
+		};
+		let executable = crate::git::TreeEntry {
+			path: "a".to_owned(),
+			kind: EntryKind::File { executable: true },
+			id: file.id.clone(),
+		};
+		assert_eq!(file.matches(&executable), cfg!(not(unix)));
+		let link = crate::git::TreeEntry {
+			kind: EntryKind::Symlink,
+			..executable
+		};
+		assert_eq!(file.matches(&link), cfg!(not(unix)));
+	}
 
 	fn workspace() -> (tempfile::TempDir, Workspace) {
 		let dir = tempfile::tempdir().unwrap();

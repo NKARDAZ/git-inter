@@ -171,7 +171,7 @@ fn render_artifact(text: &mut String, key: &str, commit: &ObjectId) {
 }
 
 impl Lock {
-	fn render(&self) -> String {
+	pub(crate) fn render(&self) -> String {
 		let mut text = String::from(HEADER);
 		for (name, commit) in &self.sources {
 			gitconfig::write_section(
@@ -211,11 +211,6 @@ impl Lock {
 
 #[cfg(windows)]
 fn replace_file(temporary: &Path, destination: &Path) -> Result<()> {
-	match fs::remove_file(destination) {
-		Ok(()) => {}
-		Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-		Err(error) => return Err(Error::io(destination)(error)),
-	}
 	fs::rename(temporary, destination).map_err(Error::io(destination))
 }
 

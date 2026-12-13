@@ -154,14 +154,13 @@ pub fn remove_source(
 		.collect();
 	let updated = delete_sections(&text, &doomed);
 	Config::parse(&updated, config_path)?;
-	write_atomic(config_path, &updated)?;
-
 	let mut lock = Lock::load(lock_path)?;
 	lock.sources.remove(source_name);
 	lock
 		.artifacts
 		.retain(|key, _| key.split('\u{1f}').next() != Some(source_name));
-	lock.save(lock_path)?;
+	let lock_body = lock.render();
+	write_pair_atomic(config_path, &updated, lock_path, &lock_body)?;
 	Ok(RemoveSourceOutcome { artifacts_removed })
 }
 
@@ -217,14 +216,90 @@ fn read_or_empty(path: &Path) -> Result<String> {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-	let mut name = path.file_name().unwrap_or_default().to_os_string();
-	name.push(".tmp");
-	let temporary: PathBuf = path.with_file_name(name);
-
 	let mut content = text.trim_end().to_owned();
 	content.push('\n');
+	let temporary = temporary_path(path);
 	fs::write(&temporary, content).map_err(Error::io(&temporary))?;
 	fs::rename(&temporary, path).map_err(Error::io(path))
+}
+
+fn write_pair_atomic(
+	first: &Path,
+	first_text: &str,
+	second: &Path,
+	second_text: &str,
+) -> Result<()> {
+	let first_temp = temporary_path(first);
+	let second_temp = temporary_path(second);
+	fs::write(&first_temp, first_text).map_err(Error::io(&first_temp))?;
+	if let Err(error) = fs::write(&second_temp, second_text).map_err(Error::io(&second_temp)) {
+		discard(&first_temp);
+		return Err(error);
+	}
+	let first_backup = backup_existing(first)?;
+	let second_backup = match backup_existing(second) {
+		Ok(backup) => backup,
+		Err(error) => {
+			restore_backup(first, &first_backup)?;
+			discard(&first_temp);
+			discard(&second_temp);
+			return Err(error);
+		}
+	};
+	let result = fs::rename(&first_temp, first)
+		.map_err(Error::io(first))
+		.and_then(|()| fs::rename(&second_temp, second).map_err(Error::io(second)));
+	if let Err(error) = result {
+		restore_backup(first, &first_backup)?;
+		restore_backup(second, &second_backup)?;
+		discard(&first_temp);
+		discard(&second_temp);
+		return Err(error);
+	}
+	discard(&first_backup);
+	discard(&second_backup);
+	Ok(())
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+	let mut name = path.file_name().unwrap_or_default().to_os_string();
+	name.push(format!(".{}.tmp", std::process::id()));
+	path.with_file_name(name)
+}
+
+fn backup_existing(path: &Path) -> Result<PathBuf> {
+	let backup = path.with_file_name(format!(
+		"{}.{}.backup",
+		path.file_name().unwrap_or_default().to_string_lossy(),
+		std::process::id()
+	));
+	match fs::rename(path, &backup) {
+		Ok(()) => Ok(backup),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PathBuf::new()),
+		Err(error) => Err(Error::io(path)(error)),
+	}
+}
+
+fn restore_backup(path: &Path, backup: &Path) -> Result<()> {
+	if backup.as_os_str().is_empty() {
+		match fs::remove_file(path) {
+			Ok(()) => return Ok(()),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+			Err(error) => return Err(Error::io(path)(error)),
+		}
+	}
+	fs::rename(backup, path).map_err(Error::io(path))
+}
+
+fn discard(path: &Path) {
+	if path.as_os_str().is_empty() {
+		return;
+	}
+	match fs::remove_file(path) {
+		Ok(()) => {}
+		Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+		Err(error) => log::warn!("cannot remove temporary file '{}': {error}", path.display()),
+	}
 }
 
 #[cfg(test)]
@@ -440,6 +515,17 @@ mod tests {
 		let lock = Lock::load(&fx.lock()).unwrap();
 		assert!(!lock.sources.contains_key("Core"));
 		assert!(lock.sources.contains_key("Other"));
+	}
+
+	#[test]
+	fn source_removal_validates_lock_before_changing_config() {
+		let fx = Fixture::new();
+		fx.source("Core", "https://x/Core", None, None).unwrap();
+		fx.artifact("Core", "a", "one").unwrap();
+		let before = fx.text();
+		fs::write(fx.lock(), "not a valid lock").unwrap();
+		assert!(remove_source(&fx.config(), &fx.lock(), "Core").is_err());
+		assert_eq!(fx.text(), before);
 	}
 
 	#[test]

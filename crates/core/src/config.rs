@@ -26,6 +26,7 @@ use crate::error::{Error, Result};
 use crate::gitconfig::{self, Section};
 use crate::object::ObjectId;
 use crate::paths;
+use crate::workspace::source_cache_name;
 
 /// What to do when a local file differs from what the sync would write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -144,6 +145,10 @@ impl Config {
 	}
 
 	fn validate(&mut self) -> Result<()> {
+		let mut cache_names = std::collections::BTreeMap::new();
+		for name in self.sources.keys() {
+			validate_cache_identity(name, &mut cache_names)?;
+		}
 		for artifact in &mut self.artifacts {
 			validate_artifact_source(artifact, &self.sources)?;
 			artifact.remote = paths::normalize_remote(&artifact.remote)?;
@@ -182,6 +187,19 @@ fn parse_source_section(section: &Section, config: &mut Config, name: &str) -> R
 	}
 	let source = parse_source(name, section)?;
 	config.sources.insert(name.to_owned(), source);
+	Ok(())
+}
+
+fn validate_cache_identity<'a>(
+	name: &'a str,
+	cache_names: &mut BTreeMap<String, &'a str>,
+) -> Result<()> {
+	let cache_name = source_cache_name(name).to_uppercase();
+	if let Some(previous) = cache_names.insert(cache_name, name) {
+		return Err(Error::Config(format!(
+			"sources '{previous}' and '{name}' have colliding cache identities"
+		)));
+	}
 	Ok(())
 }
 
@@ -279,7 +297,8 @@ fn parse_source(name: &str, section: &Section) -> Result<Source> {
 			.chars()
 			.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
 		&& !name.starts_with(' ')
-		&& !name.ends_with(' ');
+		&& !name.ends_with([' ', '.'])
+		&& !name.chars().any(char::is_control);
 	if !name_ok {
 		return Err(at(
 			section,
@@ -299,10 +318,13 @@ fn parse_source(name: &str, section: &Section) -> Result<Source> {
 		return Err(at(section, "invalid repository location"));
 	}
 
-	let branch = values.get("branch").map(|value| (*value).to_owned());
+	let branch = values
+		.get("branch")
+		.map(|value| value.trim())
+		.filter(|value| !value.is_empty())
+		.map(str::to_owned);
 	if let Some(branch) = &branch {
-		let bad = branch.is_empty()
-			|| branch.starts_with('-')
+		let bad = branch.starts_with('-')
 			|| branch.contains(':')
 			|| branch.chars().any(|c| c.is_control() || c.is_whitespace());
 		if bad {
@@ -431,6 +453,10 @@ mod tests {
 		assert!(parse("[source \"s\"]\n repository = r\n commit = abc\n").is_err());
 		assert!(parse("[source \"s\"]\n repository = -x\n").is_err());
 		assert!(parse("[settings]\n on_conflict = maybe\n").is_err());
+		assert!(parse("[source \"bad.\"]\n repository = r\n").is_err());
+		assert!(
+			parse("[source \"Core\"]\n repository = r\n[source \"core\"]\n repository = r2\n").is_err()
+		);
 	}
 
 	#[test]

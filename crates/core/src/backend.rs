@@ -2,18 +2,15 @@
 //!
 //! * [`ObjectsProvider`] downloads exactly the needed blobs in one batch and streams them out of
 //!   `git cat-file --batch`.
-//! * [`SparseProvider`] lets git materialize the selected paths through `sparse-checkout` in a
-//!   scratch work tree and copies the files from there.
+//! * [`SparseProvider`] materializes selected paths in a scratch sparse work tree, then reads
+//!   their original blobs so smudge filters and line-ending conversion cannot alter the output.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
 
-use crate::error::{Error, Result};
-use crate::git::{BlobReader, EntryKind, GitRepo, TreeEntry};
+use crate::error::Result;
+use crate::git::{BlobReader, GitRepo, TreeEntry};
 use crate::object::ObjectId;
-use crate::workspace::os_str_bytes;
 
 /// Source of file contents for already planned entries.
 pub trait ContentProvider {
@@ -62,7 +59,7 @@ impl ContentProvider for ObjectsProvider<'_> {
 pub struct SparseProvider<'a> {
 	repo: &'a GitRepo,
 	commit: &'a ObjectId,
-	stage: Option<PathBuf>,
+	reader: Option<BlobReader>,
 }
 
 impl<'a> SparseProvider<'a> {
@@ -70,7 +67,7 @@ impl<'a> SparseProvider<'a> {
 		Self {
 			repo,
 			commit,
-			stage: None,
+			reader: None,
 		}
 	}
 }
@@ -81,36 +78,17 @@ impl ContentProvider for SparseProvider<'_> {
 			.iter()
 			.map(|entry| sparse_pattern(&entry.path))
 			.collect();
-		let stage = self.repo.checkout_sparse(self.commit, &patterns)?;
-		self.stage = Some(stage.to_path_buf());
+		self.repo.checkout_sparse(self.commit, &patterns)?;
 		Ok(())
 	}
 
 	fn copy_to<W: Write>(&mut self, entry: &TreeEntry, out: &mut W) -> Result<()> {
-		let stage = self
-			.stage
-			.as_deref()
-			.ok_or_else(|| Error::GitOutput("sparse checkout was not prepared".to_owned()))?;
-		let path = entry
-			.path
-			.split('/')
-			.fold(stage.to_path_buf(), |path, component| path.join(component));
-		copy_staged(&path, entry.kind, out)
+		let reader = match &mut self.reader {
+			Some(reader) => reader,
+			slot @ None => slot.insert(self.repo.blob_reader()?),
+		};
+		reader.read_into(&entry.id, out)
 	}
-}
-
-fn copy_staged<W: Write>(path: &Path, kind: EntryKind, out: &mut W) -> Result<()> {
-	let is_link = fs::symlink_metadata(path)
-		.map_err(Error::io(path))?
-		.is_symlink();
-	if kind == EntryKind::Symlink && is_link {
-		let target = fs::read_link(path).map_err(Error::io(path))?;
-		return out
-			.write_all(&os_str_bytes(target.as_os_str()))
-			.map_err(Error::io(path));
-	}
-	let mut file = File::open(path).map_err(Error::io(path))?;
-	io::copy(&mut file, out).map(drop).map_err(Error::io(path))
 }
 
 /// Builds an anchored, escaped no-cone sparse-checkout pattern for an exact path.

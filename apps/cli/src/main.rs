@@ -34,7 +34,16 @@ fn init_logger(verbose: bool) {
 }
 
 fn execute(cli: Cli) -> Result<()> {
-	let lock_path = cli.lock.unwrap_or_else(|| default_lock_path(&cli.config));
+	let config_path = absolute_path(&cli.config)?;
+	let lock_path = match cli.lock {
+		Some(path) => absolute_path(&path)?,
+		None => default_lock_path(&config_path),
+	};
+	let cli = Cli {
+		config: config_path,
+		lock: Some(lock_path.clone()),
+		..cli
+	};
 	match cli.command {
 		Command::Sync(args) => sync::run(&SyncOptions {
 			config_path: cli.config,
@@ -108,6 +117,10 @@ fn execute(cli: Cli) -> Result<()> {
 			Ok(())
 		}
 	}
+}
+
+fn absolute_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
+	std::path::absolute(path).map_err(Error::io(path))
 }
 
 fn main() -> ExitCode {

@@ -102,8 +102,10 @@ fn map_entries<'a>(
 	let mut mapped = BTreeMap::new();
 	for entry in entries {
 		if entry.kind == EntryKind::Submodule {
-			log::warn!("{}: skipping submodule '{}'", spec.source, entry.path);
-			continue;
+			return Err(Error::GitOutput(format!(
+				"{}: submodule '{}' cannot be synchronized as a file or directory",
+				spec.source, entry.path
+			)));
 		}
 		let local = paths::map_to_local(spec.remote, spec.local, &entry.path).ok_or_else(|| {
 			Error::GitOutput(format!(
@@ -117,7 +119,11 @@ fn map_entries<'a>(
 				spec.remote, spec.source
 			)));
 		}
-		mapped.insert(local, entry);
+		if mapped.insert(local.clone(), entry).is_some() {
+			return Err(Error::GitOutput(format!(
+				"multiple repository entries map to local path '{local}'"
+			)));
+		}
 	}
 	Ok(mapped)
 }
@@ -135,20 +141,30 @@ fn plan_upstream_entry(
 	plan: &mut ArtifactPlan,
 	local: &str,
 	entry: &TreeEntry,
-	context: (Option<&ObjectId>, &LocalState),
+	context: (Option<&TreeEntry>, &LocalState, bool),
 ) -> Result<()> {
-	let (base_id, state) = context;
+	let (base_entry, state, base_has_related_path) = context;
 	match state {
 		LocalState::Missing => plan
 			.writes
 			.push(planned_write(entry, local, WriteKind::Create)),
 		LocalState::Entry(current) if current.matches(entry) => plan.unchanged += 1,
-		LocalState::Entry(current) => plan_changed_entry(spec, plan, local, entry, (base_id, current)),
+		LocalState::Entry(current) => plan_changed_entry(spec, plan, local, entry, (base_entry, current)),
 		LocalState::Blocked if spec.policy == ConflictPolicy::Overwrite => {
-			return Err(Error::PathBlocked(local.to_owned()));
+			plan.deletes.push(local.to_owned());
+			plan
+				.writes
+				.push(planned_write(entry, local, WriteKind::Overwrite));
 		}
 		LocalState::Blocked => {
-			plan.decide(spec.policy, local, REASON_BLOCKED);
+			if base_has_related_path {
+				plan.deletes.push(local.to_owned());
+				plan
+					.writes
+					.push(planned_write(entry, local, WriteKind::Update));
+			} else {
+				plan.decide(spec.policy, local, REASON_BLOCKED);
+			}
 		}
 	}
 	Ok(())
@@ -159,9 +175,9 @@ fn plan_changed_entry(
 	plan: &mut ArtifactPlan,
 	local: &str,
 	entry: &TreeEntry,
-	ids: (Option<&ObjectId>, &crate::workspace::LocalEntry),
+	ids: (Option<&TreeEntry>, &crate::workspace::LocalEntry),
 ) {
-	if ids.0 == Some(&ids.1.id) && ids.1.kind == entry.kind {
+	if ids.0.is_some_and(|base| ids.1.matches(base)) {
 		plan
 			.writes
 			.push(planned_write(entry, local, WriteKind::Update));
@@ -200,6 +216,9 @@ fn plan_removed_entry(
 		LocalState::Blocked if spec.policy == ConflictPolicy::Reject => {
 			plan.decide(spec.policy, local, REASON_BLOCKED);
 		}
+		LocalState::Blocked if spec.policy == ConflictPolicy::Overwrite => {
+			plan.deletes.push(local.to_owned());
+		}
 		LocalState::Blocked => {
 			log::warn!("{local}: removed upstream but replaced by a directory locally; leaving it");
 		}
@@ -231,12 +250,23 @@ pub fn plan_artifact(
 		);
 	}
 
-	let base_id = |local: &str| base.as_ref().and_then(|map| map.get(local)).map(|e| &e.id);
+	let base_entry = |local: &str| base.as_ref().and_then(|map| map.get(local)).copied();
 	let mut plan = ArtifactPlan::default();
 
 	for (local, entry) in &upstream {
 		let state = workspace.inspect(local, spec.algo)?;
-		plan_upstream_entry(spec, &mut plan, local, entry, (base_id(local), &state))?;
+		let base_has_related_path = base.as_ref().is_some_and(|entries| {
+			entries
+				.keys()
+				.any(|base_local| paths::is_under(base_local, local) || paths::is_under(local, base_local))
+		});
+		plan_upstream_entry(
+			spec,
+			&mut plan,
+			local,
+			entry,
+			(base_entry(local), &state, base_has_related_path),
+		)?;
 	}
 
 	let Some(base) = &base else {
@@ -420,6 +450,32 @@ mod tests {
 	}
 
 	#[test]
+	fn submodules_are_rejected_instead_of_silently_disappearing() {
+		let fx = Fixture::new();
+		let upstream = [TreeEntry {
+			kind: EntryKind::Submodule,
+			..entry("src/module", "commit")
+		}];
+		assert!(fx.plan(ConflictPolicy::Reject, &upstream, None).is_err());
+	}
+
+	#[test]
+	fn upstream_kind_change_is_not_a_local_modification() {
+		let fx = Fixture::new();
+		fx.put("vendor/a.txt", "target");
+		let base = [entry("src/a.txt", "target")];
+		let upstream = [TreeEntry {
+			kind: EntryKind::Symlink,
+			..entry("src/a.txt", "target")
+		}];
+		let plan = fx
+			.plan(ConflictPolicy::Reject, &upstream, Some(&base))
+			.unwrap();
+		assert_eq!(plan.writes.len(), usize::from(cfg!(unix)));
+		assert!(plan.rejected.is_empty());
+	}
+
+	#[test]
 	fn missing_remote_path_is_an_error_without_base() {
 		let fx = Fixture::new();
 		let result = fx.plan(ConflictPolicy::Reject, &[], None);
@@ -431,10 +487,9 @@ mod tests {
 		let fx = Fixture::new();
 		fx.put("vendor/a.txt/inner", "x");
 		let upstream = [entry("src/a.txt", "v")];
-		assert!(matches!(
-			fx.plan(ConflictPolicy::Overwrite, &upstream, None),
-			Err(Error::PathBlocked(_))
-		));
+		let overwrite = fx.plan(ConflictPolicy::Overwrite, &upstream, None).unwrap();
+		assert_eq!(overwrite.deletes, vec!["vendor/a.txt"]);
+		assert_eq!(overwrite.writes.len(), 1);
 		assert_eq!(
 			fx
 				.plan(ConflictPolicy::Preserve, &upstream, None)

@@ -18,7 +18,7 @@ use crate::journal::{ActiveJournal, Journal};
 use crate::lock::{Lock, artifact_key};
 use crate::object::ObjectId;
 use crate::plan::{ArtifactPlan, ArtifactSpec, PlannedWrite, WriteKind, plan_artifact};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, source_cache_name};
 
 const DEFAULT_CACHE_DIR: &str = ".git-inter/cache";
 
@@ -31,7 +31,7 @@ pub struct SyncOptions {
 	pub sources: Vec<String>,
 	/// Use the commits from the lock file instead of resolving revisions.
 	pub locked: bool,
-	/// Plan only; do not write files or the lock file.
+	/// Plan only; do not write project files or the lock file. The cache may be updated.
 	pub dry_run: bool,
 	/// Overrides every conflict policy from the configuration.
 	pub on_conflict: Option<ConflictPolicy>,
@@ -81,10 +81,12 @@ struct Context<'cfg, 'lock> {
 
 /// Runs a synchronization.
 pub fn run(options: &SyncOptions) -> Result<SyncReport> {
-	let root = project_root(&options.config_path);
-	Journal::recover_interrupted(&root, &options.lock_path)?;
-	let config = Config::load(&options.config_path)?;
-	let mut lock = Lock::load(&options.lock_path)?;
+	let config_path = absolute_path(&options.config_path)?;
+	let lock_path = absolute_path(&options.lock_path)?;
+	let root = project_root(&config_path);
+	Journal::recover_interrupted(&root, &lock_path)?;
+	let config = Config::load(&config_path)?;
+	let mut lock = Lock::load(&lock_path)?;
 	let selected = select_sources(&config, &options.sources)?;
 
 	let cache_dir = match options
@@ -146,7 +148,7 @@ pub fn run(options: &SyncOptions) -> Result<SyncReport> {
 		return Ok(report);
 	}
 
-	let journal = Journal::begin(workspace.root(), &options.lock_path)?;
+	let journal = Journal::begin(workspace.root(), &lock_path)?;
 	save_journal_paths(&journal, &prepared)?;
 	journal.save_lock()?;
 	let journal = journal.activate()?;
@@ -157,6 +159,7 @@ pub fn run(options: &SyncOptions) -> Result<SyncReport> {
 		journal: &journal,
 		lock: &mut lock,
 		options,
+		lock_path: &lock_path,
 		config: &config,
 	});
 	match result {
@@ -197,6 +200,7 @@ struct ApplyContext<'a> {
 	journal: &'a ActiveJournal,
 	lock: &'a mut Lock,
 	options: &'a SyncOptions,
+	lock_path: &'a Path,
 	config: &'a Config,
 }
 
@@ -208,6 +212,7 @@ fn apply_all(context: &mut ApplyContext<'_>) -> Result<()> {
 		journal,
 		lock,
 		options,
+		lock_path,
 		config,
 	} = context;
 	for source in prepared.iter() {
@@ -217,12 +222,15 @@ fn apply_all(context: &mut ApplyContext<'_>) -> Result<()> {
 			.insert(source.name.to_owned(), source.commit.clone());
 		for prepared_artifact in &source.artifacts {
 			let artifact = prepared_artifact.artifact;
-			lock.artifacts.insert(
-				artifact_key(source.name, &artifact.remote, &artifact.local),
-				source.commit.clone(),
+			let key = artifact_key(source.name, &artifact.remote, &artifact.local);
+			update_artifact_lock(
+				lock,
+				key,
+				&source.commit,
+				prepared_artifact.plan.preserved.is_empty(),
 			);
 		}
-		lock.save(&options.lock_path)?;
+		lock.save(lock_path)?;
 	}
 
 	if options.sources.is_empty() {
@@ -236,7 +244,13 @@ fn apply_all(context: &mut ApplyContext<'_>) -> Result<()> {
 			.collect();
 		lock.artifacts.retain(|key, _| valid.contains(key));
 	}
-	lock.save(&options.lock_path)
+	lock.save(lock_path)
+}
+
+fn update_artifact_lock(lock: &mut Lock, key: String, commit: &ObjectId, advance: bool) {
+	if advance {
+		lock.artifacts.insert(key, commit.clone());
+	}
 }
 
 fn describe(report: &SyncReport) -> String {
@@ -244,6 +258,10 @@ fn describe(report: &SyncReport) -> String {
 		"{} written, {} deleted, {} preserved, {} unchanged",
 		report.written, report.deleted, report.preserved, report.unchanged
 	)
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+	std::path::absolute(path).map_err(Error::io(path))
 }
 
 fn project_root(config_path: &Path) -> PathBuf {
@@ -295,7 +313,11 @@ fn ensure_cache_dir(cache_dir: &Path) -> Result<()> {
 fn resolve_repository(root: &Path, repository: &str) -> String {
 	let repository = repository.trim();
 	if !repository.contains("://") {
-		let candidate = root.join(repository);
+		let candidate = if Path::new(repository).is_absolute() {
+			PathBuf::from(repository)
+		} else {
+			root.join(repository)
+		};
 		if candidate.is_dir()
 			&& let Ok(absolute) = candidate.canonicalize()
 		{
@@ -317,7 +339,7 @@ fn prepare_source<'cfg>(
 	let url = resolve_repository(&context.root, &source.repository);
 	let locked_commit = context.lock.sources.get(name);
 	let repo = GitRepo::open(
-		&context.cache_dir.join(name),
+		&context.cache_dir.join(source_cache_name(name)),
 		&url,
 		source.commit.as_ref().or(locked_commit),
 	)?;
@@ -447,14 +469,16 @@ fn apply_with<P: ContentProvider>(
 	}
 
 	for prepared in &source.artifacts {
+		let mut deletes = prepared.plan.deletes.clone();
+		deletes.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+		for local in deletes {
+			workspace.remove(&local, &prepared.artifact.local)?;
+			log::info!("delete {local}");
+		}
 		for write in &prepared.plan.writes {
 			journal.prepare_project_path(&write.local)?;
 			write_entry(workspace, provider, write)?;
 			log::info!("{} {}", verb(write.kind), write.local);
-		}
-		for local in &prepared.plan.deletes {
-			workspace.remove(local, &prepared.artifact.local)?;
-			log::info!("delete {local}");
 		}
 		for local in &prepared.plan.preserved {
 			log::warn!("preserved local changes in {local}");
@@ -503,5 +527,133 @@ fn log_plan(source: &PreparedSource<'_>) {
 		for local in &prepared.plan.preserved {
 			log::warn!("would preserve local changes in {local}");
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::process::Command;
+
+	struct Fixture {
+		_project: tempfile::TempDir,
+		remote: tempfile::TempDir,
+		root: PathBuf,
+		config: PathBuf,
+		lock: PathBuf,
+	}
+
+	impl Fixture {
+		fn new() -> Self {
+			let project = tempfile::tempdir().unwrap();
+			let remote = tempfile::tempdir().unwrap();
+			let root = project.path().join("project");
+			fs::create_dir(&root).unwrap();
+			git(remote.path(), &["init", "--quiet"]);
+			git(remote.path(), &["config", "user.name", "Test"]);
+			git(remote.path(), &["config", "user.email", "test@example.com"]);
+			git(remote.path(), &["config", "commit.gpgsign", "false"]);
+			fs::write(remote.path().join("file.txt"), "one").unwrap();
+			git(remote.path(), &["add", "file.txt"]);
+			git(remote.path(), &["commit", "--quiet", "-m", "one"]);
+			let config = root.join(".gitinter");
+			let lock = root.join(".gitinter.lock");
+			let repository = remote.path().to_string_lossy().replace('\\', "/");
+			let repository = format!("file:///{repository}");
+			fs::write(&config, format!("[source \"local\"]\n repository = \"{repository}\"\n[artifact \"local\"]\n source = \"\"\n target = \"vendor\"\n")).unwrap();
+			Self {
+				_project: project,
+				remote,
+				root,
+				config,
+				lock,
+			}
+		}
+
+		fn options(&self) -> SyncOptions {
+			SyncOptions {
+				config_path: self.config.clone(),
+				lock_path: self.lock.clone(),
+				sources: Vec::new(),
+				locked: false,
+				dry_run: false,
+				on_conflict: None,
+				backend: None,
+				cache_dir: None,
+			}
+		}
+
+		fn commit(&self, message: &str) {
+			git(self.remote.path(), &["add", "-A"]);
+			git(self.remote.path(), &["commit", "--quiet", "-m", message]);
+		}
+	}
+
+	fn git(directory: &Path, args: &[&str]) {
+		let output = Command::new("git")
+			.current_dir(directory)
+			.args(args)
+			.output()
+			.unwrap();
+		assert!(
+			output.status.success(),
+			"git {args:?}: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+	}
+
+	#[test]
+	fn synchronizes_file_directory_transitions_and_preserves_base() {
+		let fx = Fixture::new();
+		run(&fx.options()).unwrap();
+		assert_eq!(
+			fs::read_to_string(fx.root.join("vendor/file.txt")).unwrap(),
+			"one"
+		);
+		fs::remove_file(fx.remote.path().join("file.txt")).unwrap();
+		fs::create_dir(fx.remote.path().join("file.txt")).unwrap();
+		fs::write(fx.remote.path().join("file.txt/child"), "two").unwrap();
+		fx.commit("file to directory");
+		run(&fx.options()).unwrap();
+		assert_eq!(
+			fs::read_to_string(fx.root.join("vendor/file.txt/child")).unwrap(),
+			"two"
+		);
+		fs::remove_dir_all(fx.remote.path().join("file.txt")).unwrap();
+		fs::write(fx.remote.path().join("file.txt"), "three").unwrap();
+		fx.commit("directory to file");
+		run(&fx.options()).unwrap();
+		assert_eq!(
+			fs::read_to_string(fx.root.join("vendor/file.txt")).unwrap(),
+			"three"
+		);
+
+		fs::write(fx.root.join("vendor/file.txt"), "local").unwrap();
+		fs::write(fx.remote.path().join("file.txt"), "four").unwrap();
+		fx.commit("upstream four");
+		let mut options = fx.options();
+		options.on_conflict = Some(ConflictPolicy::Preserve);
+		run(&options).unwrap();
+		let lock = Lock::load(&fx.lock).unwrap();
+		let key = artifact_key("local", "", "vendor");
+		assert_ne!(lock.artifacts.get(&key), lock.sources.get("local"));
+		fs::remove_file(fx.remote.path().join("file.txt")).unwrap();
+		fx.commit("remove upstream");
+		run(&options).unwrap();
+		assert_eq!(
+			fs::read_to_string(fx.root.join("vendor/file.txt")).unwrap(),
+			"local"
+		);
+	}
+
+	#[test]
+	fn nested_lock_path_is_used_by_sync_and_journal() {
+		let fx = Fixture::new();
+		let nested = fx.root.join("state/custom.lock");
+		let mut options = fx.options();
+		options.lock_path = nested.clone();
+		run(&options).unwrap();
+		assert!(nested.is_file());
+		assert!(!fx.root.join("state").join("state/custom.lock").exists());
 	}
 }

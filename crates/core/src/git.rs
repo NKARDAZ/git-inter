@@ -376,10 +376,7 @@ fn run_command(mut command: Command, label: &str, input: Option<&[u8]>) -> Resul
 pub fn hash_local_file(root: &Path, rel: &str, path: &Path, algo: HashAlgo) -> Result<ObjectId> {
 	let mut command = Command::new("git");
 	command
-		.arg("--git-dir")
-		.arg(root.join(".git"))
-		.arg("--work-tree")
-		.arg(root)
+		.current_dir(root)
 		.args([
 			"-c",
 			&format!("extensions.objectformat={}", algo.git_name()),
@@ -430,13 +427,12 @@ pub(crate) fn parse_ls_tree(raw: &[u8], remote: &str) -> Result<Vec<TreeEntry>> 
 			)));
 		};
 
-		let Ok(path) = std::str::from_utf8(name) else {
-			log::warn!(
-				"skipping an entry with a non-UTF-8 path: {}",
+		let path = std::str::from_utf8(name).map_err(|_| {
+			Error::GitOutput(format!(
+				"repository entry has a non-UTF-8 path: {}",
 				String::from_utf8_lossy(name)
-			);
-			continue;
-		};
+			))
+		})?;
 		if !paths::is_under(path, remote) {
 			continue;
 		}

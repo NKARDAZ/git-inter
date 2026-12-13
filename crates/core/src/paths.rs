@@ -71,6 +71,9 @@ fn normalize(raw: &str) -> Result<String> {
 
 /// Normalizes the `remote` part of an import; leading and trailing slashes are ignored.
 pub fn normalize_remote(raw: &str) -> Result<String> {
+	if raw.contains('\\') {
+		return Err(invalid(raw, "repository paths must use '/' separators"));
+	}
 	normalize(raw)
 }
 
@@ -87,13 +90,30 @@ pub fn normalize_local(raw: &str) -> Result<String> {
 	{
 		return Err(invalid(raw, "drive prefixes are not allowed"));
 	}
-	normalize(&unified)
+	let normalized = normalize(&unified)?;
+	if normalized
+		.split('/')
+		.next()
+		.is_some_and(|first| first.eq_ignore_ascii_case(".git-inter"))
+	{
+		return Err(invalid(
+			raw,
+			"the internal .git-inter directory is reserved",
+		));
+	}
+	Ok(normalized)
 }
 
 /// Validates a path reported by git before it is mapped onto the local filesystem.
 pub fn check_repo_path(path: &str) -> Result<()> {
 	if path.is_empty() {
 		return Err(invalid(path, "empty path"));
+	}
+	if path.contains('\\') {
+		return Err(invalid(
+			path,
+			"repository paths must not contain backslashes",
+		));
 	}
 	for component in path.split('/') {
 		if matches!(component, "" | "." | "..") {
@@ -144,8 +164,8 @@ pub fn parent(path: &str) -> &str {
 /// Returns `true` when two local roots are equal or one contains the other.
 /// Case is folded because artifact targets must also be safe on case-insensitive filesystems.
 pub fn overlaps(a: &str, b: &str) -> bool {
-	let a = a.to_lowercase();
-	let b = b.to_lowercase();
+	let a = a.to_uppercase();
+	let b = b.to_uppercase();
 	is_under(&a, &b) || is_under(&b, &a)
 }
 
@@ -168,6 +188,8 @@ mod tests {
 		assert!(normalize_remote("a/CON.txt").is_err());
 		assert!(normalize_remote("a/com1").is_err());
 		assert!(normalize_remote("a/communication").is_ok());
+		assert!(normalize_remote("a\\b").is_err());
+		assert!(check_repo_path("a\\..\\outside").is_err());
 	}
 
 	#[test]
@@ -177,6 +199,7 @@ mod tests {
 		assert!(normalize_local("/etc").is_err());
 		assert!(normalize_local("C:/x").is_err());
 		assert!(normalize_local("../x").is_err());
+		assert!(normalize_local(".git-inter/cache").is_err());
 	}
 
 	#[test]
@@ -201,6 +224,7 @@ mod tests {
 		assert!(overlaps("", "a"));
 		assert!(overlaps("Vendor/UI", "vendor/ui"));
 		assert!(overlaps("Vendor", "vendor/ui"));
+		assert!(overlaps("ß", "SS"));
 		assert!(!overlaps("a", "ab"));
 	}
 
