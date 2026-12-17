@@ -61,10 +61,16 @@ pub struct ArtifactArgs {
 	pub source_name: String,
 
 	/// Path of a file or directory inside the repository (empty string: the whole tree).
+	/// A trailing `/*` selects everything inside the directory.
 	pub source_path: String,
 
-	/// Destination path inside the project.
+	/// Destination path inside the project. A trailing `/*` places the source inside that
+	/// directory under its own name.
 	pub target_path: String,
+
+	/// Allow the target to be shared with other artifacts that are `mixed` as well.
+	#[arg(long, conflicts_with = "remove")]
+	pub mixed: bool,
 
 	/// Remove the artifact matching all three path arguments.
 	#[arg(long)]
@@ -178,6 +184,7 @@ mod tests {
 										ref source_name,
 										ref source_path,
 										ref target_path,
+										mixed: false,
 										remove: true,
 						}) if source_name == "Core" && source_path == "assets/ui" && target_path == "vendor/ui"
 		));

@@ -8,6 +8,7 @@ use clap::Parser;
 use git_inter_core::edit::{self, ArtifactRequest, SourceRequest};
 use git_inter_core::error::{Error, Result};
 use git_inter_core::sync::{self, SyncOptions};
+use git_inter_core::workspace::resolve_path;
 
 fn init_logger(verbose: bool) {
 	let level = if verbose {
@@ -34,19 +35,14 @@ fn init_logger(verbose: bool) {
 }
 
 fn execute(cli: Cli) -> Result<()> {
-	let config_path = absolute_path(&cli.config)?;
-	let lock_path = match cli.lock {
-		Some(path) => absolute_path(&path)?,
+	let config_path = resolve_path(&cli.config)?;
+	let lock_path = match &cli.lock {
+		Some(path) => resolve_path(path)?,
 		None => default_lock_path(&config_path),
-	};
-	let cli = Cli {
-		config: config_path,
-		lock: Some(lock_path.clone()),
-		..cli
 	};
 	match cli.command {
 		Command::Sync(args) => sync::run(&SyncOptions {
-			config_path: cli.config,
+			config_path: config_path.clone(),
 			lock_path,
 			sources: args.sources,
 			locked: args.locked,
@@ -58,7 +54,7 @@ fn execute(cli: Cli) -> Result<()> {
 		.map(drop),
 		Command::Source(args) => {
 			if args.remove {
-				let outcome = edit::remove_source(&cli.config, &lock_path, &args.name)?;
+				let outcome = edit::remove_source(&config_path, &lock_path, &args.name)?;
 				log::info!(
 					"removed source '{}' and {} artifact(s)",
 					args.name,
@@ -72,7 +68,8 @@ fn execute(cli: Cli) -> Result<()> {
 				.as_deref()
 				.ok_or_else(|| Error::Config("a repository is required when adding a source".to_owned()))?;
 			edit::add_source(
-				&cli.config,
+				&config_path,
+				&lock_path,
 				&SourceRequest {
 					name: &args.name,
 					repository,
@@ -86,7 +83,8 @@ fn execute(cli: Cli) -> Result<()> {
 		Command::Artifact(args) => {
 			if args.remove {
 				edit::remove_artifact(
-					&cli.config,
+					&config_path,
+					&lock_path,
 					&args.source_name,
 					&args.source_path,
 					&args.target_path,
@@ -101,11 +99,13 @@ fn execute(cli: Cli) -> Result<()> {
 				return Ok(());
 			}
 			edit::add_artifact(
-				&cli.config,
+				&config_path,
+				&lock_path,
 				&ArtifactRequest {
 					source_name: &args.source_name,
 					source_path: &args.source_path,
 					target_path: &args.target_path,
+					mixed: args.mixed,
 				},
 			)?;
 			log::info!(
@@ -117,10 +117,6 @@ fn execute(cli: Cli) -> Result<()> {
 			Ok(())
 		}
 	}
-}
-
-fn absolute_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
-	std::path::absolute(path).map_err(Error::io(path))
 }
 
 fn main() -> ExitCode {

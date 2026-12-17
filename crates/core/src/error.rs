@@ -73,6 +73,12 @@ pub enum Error {
 		commit: String,
 	},
 
+	/// A repository tree contains a submodule, which cannot be extracted.
+	#[error(
+		"'{path}' of source '{source_name}' is a submodule, which cannot be extracted; narrow the artifact so that it does not include it"
+	)]
+	Submodule { source_name: String, path: String },
+
 	/// A local path is occupied by an entry of an incompatible kind (for example a directory).
 	#[error(
 		"local path '{0}' is occupied by an incompatible filesystem entry; remove it manually or choose another conflict policy"
@@ -82,6 +88,13 @@ pub enum Error {
 	/// The lock file does not match the configuration while `--locked` was requested.
 	#[error("lock file is out of sync with the configuration: {0}")]
 	LockMismatch(String),
+
+	/// Another process is synchronizing the same project.
+	#[error(
+		"another git-inter process (pid {owner}) is working in this project; if no such process is running, delete '{}'",
+		path.display()
+	)]
+	Busy { path: PathBuf, owner: String },
 
 	/// Local changes were found and the `reject` policy forbids touching them.
 	#[error("sync rejected, local changes were detected (nothing was written):\n{}", format_list(.0))]

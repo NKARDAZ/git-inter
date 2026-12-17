@@ -1,29 +1,101 @@
 //! Crash recovery for project and lock-file modifications.
 //!
-//! Before the first write, every affected path is saved in a private journal directory. The
-//! journal is atomically renamed to `active` before applying changes. A failed or interrupted
-//! operation can therefore restore the exact previous state on the next invocation. Backups remain
-//! in the journal during restoration, making recovery itself repeatable after an interruption.
+//! Before the first write, every affected path is saved in a private journal directory and
+//! listed in a manifest. The journal is atomically renamed to `active` before applying changes.
+//! A failed or interrupted operation can therefore restore the exact previous state on the next
+//! invocation. Backups remain in the journal during restoration, making recovery itself
+//! repeatable after an interruption.
+//!
+//! Layout of a journal directory:
+//!
+//! ```text
+//! files/<path>   copies of the paths that existed
+//! manifest       `present <path>`, `missing <path>` and `dir <path>` lines
+//! lock*          the saved lock file and where it lives
+//! complete       written last, once the journal is durable
+//! committed      written when the synchronization succeeded
+//! ```
+//!
+//! `dir` lines name directories that did not exist and may have been created by the operation;
+//! recovery removes them again when they are empty, and touches no other directory.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::paths;
-use crate::workspace::Workspace;
+use crate::workspace::{
+	Workspace, ensure_real_directory, is_absent, is_real_directory, sync_directory,
+};
 
 const PREPARING_DIR: &str = ".git-inter/journal.preparing";
 const ACTIVE_DIR: &str = ".git-inter/journal.active";
 const FILES_DIR: &str = "files";
+const MANIFEST: &str = "manifest";
 const LOCK_FILE: &str = "lock";
 const LOCK_PRESENT: &str = "lock.present";
 const LOCK_PATH: &str = "lock.path";
 const COMPLETE_MARKER: &str = "complete";
 const COMMITTED_MARKER: &str = "committed";
-const MISSING_MARKER: &str = ".missing";
+const RUN_LOCK_FILE: &str = "run.lock";
+
+/// Excludes concurrent runs in one project; removed again when dropped.
+pub struct RunLock {
+	path: PathBuf,
+}
+
+impl RunLock {
+	/// Takes the project-wide lock, or fails when another process holds it.
+	pub fn acquire(root: &Path) -> Result<Self> {
+		let directory = ensure_real_directory(&root.join(".git-inter"))?;
+		let path = directory.join(RUN_LOCK_FILE);
+		match fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(&path)
+		{
+			Ok(mut file) => {
+				writeln!(file, "{}", std::process::id()).map_err(Error::io(&path))?;
+				Ok(Self { path })
+			}
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+				let owner = fs::read_to_string(&path).unwrap_or_default();
+				Err(Error::Busy {
+					owner: owner.trim().to_owned(),
+					path,
+				})
+			}
+			Err(error) => Err(Error::io(&path)(error)),
+		}
+	}
+}
+
+impl Drop for RunLock {
+	fn drop(&mut self) {
+		match fs::remove_file(&self.path) {
+			Ok(()) => {}
+			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+			Err(error) => log::warn!("cannot remove '{}': {error}", self.path.display()),
+		}
+	}
+}
+
+/// Whether a saved path existed before the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saved {
+	Present,
+	Missing,
+}
+
+#[derive(Debug, Default)]
+struct Saves {
+	paths: BTreeMap<String, Saved>,
+	/// Directories that did not exist when a missing path below them was saved.
+	created_dirs: BTreeSet<String>,
+}
 
 /// A recoverable set of project and lock-file changes.
 pub struct Journal {
@@ -31,10 +103,29 @@ pub struct Journal {
 	root: PathBuf,
 	lock_path: PathBuf,
 	active: PathBuf,
-	saved_paths: RefCell<BTreeSet<String>>,
+	saves: RefCell<Saves>,
+}
+
+/// Whether `path` or one of its ancestors is saved.
+fn is_covered(saved: &BTreeMap<String, Saved>, path: &str) -> bool {
+	let mut current = path;
+	loop {
+		if saved.contains_key(current) {
+			return true;
+		}
+		if current.is_empty() {
+			return false;
+		}
+		current = paths::parent(current);
+	}
 }
 
 impl Journal {
+	/// Whether an earlier operation was interrupted and has to be recovered.
+	pub fn is_interrupted(root: &Path) -> bool {
+		root.join(ACTIVE_DIR).is_dir()
+	}
+
 	/// Recovers an interrupted operation before configuration or lock files are read.
 	pub fn recover_interrupted(root: &Path, lock_path: &Path) -> Result<()> {
 		recover(root, lock_path)
@@ -42,57 +133,86 @@ impl Journal {
 
 	/// Recovers an interrupted operation, if any, and prepares a new journal.
 	pub fn begin(root: &Path, lock_path: &Path) -> Result<Self> {
-		let workspace = Workspace::new(root.to_path_buf());
+		let workspace = Workspace::create(root.to_path_buf())?;
 		recover(root, lock_path)?;
 		let preparing = root.join(PREPARING_DIR);
 		remove_directory(&preparing)?;
-		fs::create_dir_all(preparing.join(FILES_DIR)).map_err(Error::io(&preparing))?;
+		ensure_real_directory(&preparing.join(FILES_DIR))?;
+		sync_directory(&preparing.join(FILES_DIR))?;
+		sync_directory(&preparing)?;
+		sync_directory(&root.join(".git-inter"))?;
 		Ok(Self {
 			workspace,
 			root: root.to_path_buf(),
 			lock_path: lock_path.to_path_buf(),
 			active: root.join(ACTIVE_DIR),
-			saved_paths: RefCell::new(BTreeSet::new()),
+			saves: RefCell::default(),
 		})
 	}
 
+	fn backup_path(&self, rel: &str) -> PathBuf {
+		self.root.join(PREPARING_DIR).join(FILES_DIR).join(rel)
+	}
+
 	/// Saves the original state of a project path before modifying it.
+	///
+	/// Saving a path covers everything below it; saving it again, or any descendant, is a no-op.
 	pub fn save_project_path(&self, rel: &str) -> Result<()> {
-		let mut saved_paths = self.saved_paths.borrow_mut();
-		if saved_paths
-			.iter()
-			.any(|saved| paths::is_under(rel, saved))
-		{
+		let can_exist = self.workspace.check_ancestors(rel)?;
+		let mut saves = self.saves.borrow_mut();
+		if is_covered(&saves.paths, rel) {
 			return Ok(());
 		}
-		let nested: Vec<String> = saved_paths
-			.iter()
-			.filter(|saved| paths::is_under(saved, rel))
-			.cloned()
-			.collect();
-		for path in &nested {
-			remove_path(&self.root.join(PREPARING_DIR).join(FILES_DIR).join(path))?;
-		}
-		for path in nested {
-			saved_paths.remove(&path);
-		}
-		drop(saved_paths);
 
-		let destination = self.root.join(PREPARING_DIR).join(FILES_DIR).join(rel);
-		let source = self.root.join(rel);
-		match fs::symlink_metadata(&source) {
-			Ok(_) => {}
-			Err(error) if error.kind() == io::ErrorKind::NotFound => {
-				fs::create_dir_all(&destination).map_err(Error::io(&destination))?;
-				fs::write(destination.join(MISSING_MARKER), b"").map_err(Error::io(&destination))?;
-				self.saved_paths.borrow_mut().insert(rel.to_owned());
-				return Ok(());
-			}
-			Err(error) => return Err(Error::io(&source)(error)),
+		self.drop_nested(&mut saves, rel)?;
+
+		let source = self.workspace.resolve(rel);
+		let exists = can_exist
+			&& match fs::symlink_metadata(&source) {
+				Ok(_) => true,
+				Err(error) if is_absent(&error) => false,
+				Err(error) => return Err(Error::io(&source)(error)),
+			};
+		if exists {
+			copy_path(&source, &self.backup_path(rel))?;
+			saves.paths.insert(rel.to_owned(), Saved::Present);
+		} else {
+			self.record_created_dirs(&mut saves, rel);
+			saves.paths.insert(rel.to_owned(), Saved::Missing);
 		}
-		copy_path(&source, &destination)?;
-		self.saved_paths.borrow_mut().insert(rel.to_owned());
 		Ok(())
+	}
+
+	/// Forgets the entries below `rel`, which the new, wider entry covers.
+	fn drop_nested(&self, saves: &mut Saves, rel: &str) -> Result<()> {
+		let prefix = format!("{rel}/");
+		let nested: Vec<(String, Saved)> = saves
+			.paths
+			.range(prefix.clone()..)
+			.take_while(|(path, _)| path.starts_with(&prefix))
+			.map(|(path, saved)| (path.clone(), *saved))
+			.collect();
+		for (path, saved) in nested {
+			self.forget_saved(saves, &path, saved)?;
+		}
+		Ok(())
+	}
+
+	fn forget_saved(&self, saves: &mut Saves, path: &str, saved: Saved) -> Result<()> {
+		if saved == Saved::Present {
+			remove_path(&self.backup_path(path))?;
+		}
+		saves.paths.remove(path);
+		Ok(())
+	}
+
+	/// Remembers the missing ancestors of a missing path: they may be created by the operation.
+	fn record_created_dirs(&self, saves: &mut Saves, rel: &str) {
+		let mut ancestor = paths::parent(rel);
+		while !ancestor.is_empty() && !self.workspace.resolve(ancestor).exists() {
+			saves.created_dirs.insert(ancestor.to_owned());
+			ancestor = paths::parent(ancestor);
+		}
 	}
 
 	/// Saves the original lock file before modifying it.
@@ -102,29 +222,49 @@ impl Journal {
 		let destination = preparing.join(LOCK_FILE);
 		let present = match fs::symlink_metadata(&source) {
 			Ok(_) => true,
-			Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+			Err(error) if is_absent(&error) => false,
 			Err(error) => return Err(Error::io(&source)(error)),
 		};
 		if present {
 			copy_path(&source, &destination)?;
 		}
-		fs::write(
-			preparing.join(LOCK_PRESENT),
+		write_durable(
+			&preparing.join(LOCK_PRESENT),
 			if present { b"1" } else { b"0" },
-		)
-		.map_err(Error::io(preparing.join(LOCK_PRESENT)))?;
-		fs::write(preparing.join(LOCK_PATH), path_bytes(&source))
-			.map_err(Error::io(preparing.join(LOCK_PATH)))
+		)?;
+		write_durable(&preparing.join(LOCK_PATH), &path_bytes(&source))?;
+		sync_directory(&preparing)
+	}
+
+	fn render_manifest(&self) -> String {
+		let saves = self.saves.borrow();
+		let mut text = String::new();
+		for (path, saved) in &saves.paths {
+			text.push_str(match saved {
+				Saved::Present => "present ",
+				Saved::Missing => "missing ",
+			});
+			text.push_str(path);
+			text.push('\n');
+		}
+		for dir in &saves.created_dirs {
+			text.push_str("dir ");
+			text.push_str(dir);
+			text.push('\n');
+		}
+		text
 	}
 
 	/// Makes the journal durable and starts the recoverable operation.
 	pub fn activate(self) -> Result<ActiveJournal> {
 		let preparing = self.root.join(PREPARING_DIR);
+		write_durable(&preparing.join(MANIFEST), self.render_manifest().as_bytes())?;
 		sync_directory(&preparing.join(FILES_DIR))?;
-		fs::write(preparing.join(COMPLETE_MARKER), b"").map_err(Error::io(&preparing))?;
+		write_durable(&preparing.join(COMPLETE_MARKER), b"")?;
 		sync_directory(&preparing)?;
 		sync_directory(&self.root.join(".git-inter"))?;
 		remove_directory(&self.active)?;
+		sync_directory(&self.root.join(".git-inter"))?;
 		fs::rename(&preparing, &self.active).map_err(Error::io(&self.active))?;
 		sync_directory(&self.root.join(".git-inter"))?;
 		Ok(ActiveJournal {
@@ -137,7 +277,7 @@ impl Journal {
 	}
 }
 
-/// An activated journal. Dropping it without `commit` attempts an immediate rollback.
+/// An activated journal. Dropping it without `commit` or `abort` attempts a rollback.
 pub struct ActiveJournal {
 	workspace: Workspace,
 	root: PathBuf,
@@ -147,28 +287,31 @@ pub struct ActiveJournal {
 }
 
 impl ActiveJournal {
-	/// Removes a destination before writing while keeping its backup in the journal.
-	pub fn prepare_project_path(&self, rel: &str) -> Result<()> {
-		remove_path(&self.root.join(rel))
-	}
-
 	/// Marks the operation complete and removes its recovery data.
 	pub fn commit(mut self) -> Result<()> {
-		fs::write(self.active.join(COMMITTED_MARKER), b"").map_err(Error::io(&self.active))?;
+		write_durable(&self.active.join(COMMITTED_MARKER), b"")?;
 		sync_directory(&self.active)?;
 		self.finished = true;
-		match remove_directory(&self.active) {
-			Ok(()) => Ok(()),
-			Err(error) => {
-				log::warn!("synchronization succeeded, but its recovery journal could not be removed: {error}");
-				Ok(())
-			}
+		if let Err(error) =
+			remove_directory(&self.active).and_then(|()| sync_directory(&self.root.join(".git-inter")))
+		{
+			log::warn!("synchronization succeeded, but its recovery journal could not be removed: {error}");
 		}
+		Ok(())
 	}
 
-	/// Restores every saved path and the lock file.
+	/// Restores every saved path and the lock file. The journal stays, so this can be repeated.
 	pub fn rollback(&self) -> Result<()> {
 		recover_from(&self.workspace, &self.root, &self.lock_path, &self.active)
+	}
+
+	/// Restores the previous state and removes the journal.
+	pub fn abort(mut self) -> Result<()> {
+		self.rollback()?;
+		remove_directory(&self.active)?;
+		sync_directory(&self.root.join(".git-inter"))?;
+		self.finished = true;
+		Ok(())
 	}
 }
 
@@ -178,101 +321,150 @@ impl Drop for ActiveJournal {
 			&& let Err(error) = self
 				.rollback()
 				.and_then(|()| remove_directory(&self.active))
+				.and_then(|()| sync_directory(&self.root.join(".git-inter")))
 		{
 			log::error!("automatic rollback failed: {error}; run sync again to recover");
 		}
 	}
 }
 
+struct Manifest {
+	paths: Vec<(String, Saved)>,
+	dirs: Vec<String>,
+}
+
+fn parse_manifest(text: &str) -> Result<Manifest> {
+	let mut manifest = Manifest {
+		paths: Vec::new(),
+		dirs: Vec::new(),
+	};
+	for line in text.lines() {
+		let entry = line.split_once(' ').filter(|(_, path)| is_safe_path(path));
+		match entry {
+			Some(("present", path)) => manifest.paths.push((path.to_owned(), Saved::Present)),
+			Some(("missing", path)) => manifest.paths.push((path.to_owned(), Saved::Missing)),
+			Some(("dir", path)) => manifest.dirs.push(path.to_owned()),
+			_ => {
+				return Err(Error::Config(format!(
+					"the recovery journal has an unreadable manifest line '{line}'"
+				)));
+			}
+		}
+	}
+	Ok(manifest)
+}
+
+/// The journal is read back with the same care as any other input: a path has to be a
+/// normalized, relative project path, or a tampered journal could delete files elsewhere.
+fn is_safe_path(path: &str) -> bool {
+	!path.is_empty() && paths::normalize_local(path).ok().as_deref() == Some(path)
+}
+
 fn recover(root: &Path, lock_path: &Path) -> Result<()> {
 	let active = root.join(ACTIVE_DIR);
-	if active.is_dir() {
-		if active.join(COMMITTED_MARKER).is_file() {
-			remove_directory(&active)?;
-			return Ok(());
-		}
-		if !active.join(COMPLETE_MARKER).is_file() {
-			return Err(Error::Config(
-				"the active recovery journal is incomplete; restore it from .git-inter/journal.preparing or remove it only after checking the project manually".to_owned(),
-			));
-		}
-		let workspace = Workspace::new(root.to_path_buf());
-		recover_from(&workspace, root, lock_path, &active)?;
-		remove_directory(&active)?;
-		log::info!("recovered the interrupted synchronization");
+	if !active.is_dir() {
+		return Ok(());
 	}
+	if active.join(COMMITTED_MARKER).is_file() {
+		remove_directory(&active)?;
+		sync_directory(&root.join(".git-inter"))?;
+		return Ok(());
+	}
+	if !active.join(COMPLETE_MARKER).is_file() {
+		return Err(Error::Config(
+			"the active recovery journal is incomplete; restore it from .git-inter/journal.preparing or remove it only after checking the project manually".to_owned(),
+		));
+	}
+	let workspace = Workspace::create(root.to_path_buf())?;
+	ensure_real_directory(&active.join(FILES_DIR))?;
+	for marker in [LOCK_PRESENT, MANIFEST] {
+		let path = active.join(marker);
+		match fs::symlink_metadata(&path) {
+			Ok(metadata) if metadata.is_file() && !metadata.is_symlink() => {}
+			Ok(_) => return Err(Error::PathBlocked(path.display().to_string())),
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+				return Err(Error::Config(format!(
+					"the active recovery journal is missing its {marker} metadata"
+				)));
+			}
+			Err(error) => return Err(Error::io(&path)(error)),
+		}
+	}
+	recover_from(&workspace, root, lock_path, &active)?;
+	remove_directory(&active)?;
+	sync_directory(&root.join(".git-inter"))?;
+	log::info!("recovered the interrupted synchronization");
 	Ok(())
 }
 
 fn recover_from(workspace: &Workspace, root: &Path, lock_path: &Path, active: &Path) -> Result<()> {
+	let manifest_path = active.join(MANIFEST);
+	let text = fs::read_to_string(&manifest_path).map_err(Error::io(&manifest_path))?;
+	let mut manifest = parse_manifest(&text)?;
 	let files = active.join(FILES_DIR);
-	if files.is_dir() {
-		let mut paths = Vec::new();
-		collect_paths(&files, &files, &mut paths)?;
-		paths.sort_by_key(|path| (path.matches('/').count(), path.len()));
-		paths.dedup();
-		for rel in paths {
-			recover_project_path(workspace, root, &files, &rel)?;
-		}
-	}
-	let lock = active.join(LOCK_FILE);
-	let present = fs::read(active.join(LOCK_PRESENT)).map_err(Error::io(active.join(LOCK_PRESENT)))?;
-	let destination = match fs::read(active.join(LOCK_PATH)) {
-		Ok(path) => path_from_bytes(&path),
-		Err(error) if error.kind() == io::ErrorKind::NotFound => absolute_from(root, lock_path),
+
+	let destination = absolute_from(root, lock_path);
+	let recorded = match fs::read(active.join(LOCK_PATH)) {
+		Ok(path) => Some(path_from_bytes(&path)),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
 		Err(error) => return Err(Error::io(active.join(LOCK_PATH))(error)),
 	};
+	if recorded.is_some_and(|path| path != destination) {
+		return Err(Error::Config(format!(
+			"the recovery journal belongs to another lock file than '{}'; run sync with the lock file that was used before",
+			destination.display()
+		)));
+	}
+
+	manifest
+		.paths
+		.sort_by_key(|(path, _)| (path.matches('/').count(), path.len()));
+	for (rel, saved) in &manifest.paths {
+		recover_project_path(workspace, &files, rel, *saved)?;
+	}
+
+	let lock = active.join(LOCK_FILE);
+	let present = fs::read(active.join(LOCK_PRESENT)).map_err(Error::io(active.join(LOCK_PRESENT)))?;
 	if present == b"1" {
 		restore_path(&lock, &destination, false)?;
 	} else {
 		remove_path(&destination)?;
 	}
-	Ok(())
-}
 
-fn recover_project_path(workspace: &Workspace, root: &Path, files: &Path, rel: &str) -> Result<()> {
-	let saved = files.join(rel);
-	let missing = saved.join(MISSING_MARKER).is_file();
-	restore_path(&saved, &root.join(rel), missing)?;
-	if missing {
-		workspace.prune_empty_parents(rel)?;
+	// Only directories that did not exist before are removed, deepest first, and only if empty.
+	manifest
+		.dirs
+		.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+	for dir in &manifest.dirs {
+		workspace.remove_empty_directory(dir)?;
 	}
 	Ok(())
 }
 
-fn collect_paths(root: &Path, directory: &Path, output: &mut Vec<String>) -> Result<()> {
-	for entry in fs::read_dir(directory).map_err(Error::io(directory))? {
-		let entry = entry.map_err(Error::io(directory))?;
-		let path = entry.path();
-		let metadata = fs::symlink_metadata(&path).map_err(Error::io(&path))?;
-		if metadata.is_dir() && !path.join(MISSING_MARKER).is_file() {
-			collect_paths(root, &path, output)?;
-			let rel = path
-				.strip_prefix(root)
-				.map_err(|_| Error::GitOutput("journal path escaped its root".to_owned()))?
-				.to_string_lossy()
-				.replace('\\', "/");
-			output.push(rel);
-			continue;
-		}
-		let rel = path
-			.strip_prefix(root)
-			.map_err(|_| Error::GitOutput("journal path escaped its root".to_owned()))?
-			.to_string_lossy()
-			.replace('\\', "/");
-		output.push(rel);
+fn recover_project_path(
+	workspace: &Workspace,
+	files: &Path,
+	rel: &str,
+	saved: Saved,
+) -> Result<()> {
+	// A link in the way fails here; a plain file in the way means nothing can exist below it.
+	let reachable = workspace.check_ancestors(rel)?;
+	match saved {
+		Saved::Missing if !reachable => Ok(()),
+		Saved::Missing => restore_path(&files.join(rel), &workspace.resolve(rel), true),
+		Saved::Present if !reachable => Err(Error::PathBlocked(rel.to_owned())),
+		Saved::Present => restore_path(&files.join(rel), &workspace.resolve(rel), false),
 	}
-	Ok(())
 }
 
 fn copy_path(source: &Path, destination: &Path) -> Result<()> {
 	let metadata = match fs::symlink_metadata(source) {
 		Ok(metadata) => metadata,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+		Err(error) if is_absent(&error) => return Ok(()),
 		Err(error) => return Err(Error::io(source)(error)),
 	};
 	if let Some(parent) = destination.parent() {
-		fs::create_dir_all(parent).map_err(Error::io(parent))?;
+		ensure_real_directory(parent)?;
 	}
 	if metadata.is_symlink() {
 		let target = fs::read_link(source).map_err(Error::io(source))?;
@@ -282,18 +474,19 @@ fn copy_path(source: &Path, destination: &Path) -> Result<()> {
 			.map(drop)
 			.map_err(Error::io(source))?;
 		fs::set_permissions(destination, metadata.permissions()).map_err(Error::io(destination))?;
-		fs::File::open(destination)
+		// Windows rejects FlushFileBuffers on a handle without write access.
+		fs::OpenOptions::new()
+			.write(true)
+			.open(destination)
 			.and_then(|file| file.sync_all())
 			.map_err(Error::io(destination))?;
-	} else if metadata.is_dir() {
-		if destination.join(MISSING_MARKER).is_file() {
-			fs::remove_file(destination.join(MISSING_MARKER)).map_err(Error::io(destination))?;
-		}
-		fs::create_dir_all(destination).map_err(Error::io(destination))?;
+	} else if is_real_directory(&metadata) {
+		ensure_real_directory(destination)?;
 		for entry in fs::read_dir(source).map_err(Error::io(source))? {
 			let entry = entry.map_err(Error::io(source))?;
 			copy_path(&entry.path(), &destination.join(entry.file_name()))?;
 		}
+		sync_directory(destination)?;
 	} else {
 		return Err(Error::PathBlocked(source.display().to_string()));
 	}
@@ -307,46 +500,48 @@ fn restore_path(source: &Path, destination: &Path, missing: bool) -> Result<()> 
 	}
 	match fs::symlink_metadata(source) {
 		Ok(_) => {}
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+		Err(error) if is_absent(&error) => return Ok(()),
 		Err(error) => return Err(Error::io(source)(error)),
 	}
 	if let Some(parent) = destination.parent() {
-		fs::create_dir_all(parent).map_err(Error::io(parent))?;
+		ensure_real_directory(parent)?;
 	}
-	copy_path(source, destination)
+	copy_path(source, destination)?;
+	if let Some(parent) = destination.parent() {
+		sync_directory(parent)?;
+	}
+	Ok(())
 }
 
 fn remove_path(path: &Path) -> Result<()> {
 	let metadata = match fs::symlink_metadata(path) {
 		Ok(metadata) => metadata,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+		Err(error) if is_absent(&error) => return Ok(()),
 		Err(error) => return Err(Error::io(path)(error)),
 	};
-	if metadata.is_dir() && !metadata.is_symlink() {
-		fs::remove_dir_all(path).map_err(Error::io(path))
+	if is_real_directory(&metadata) {
+		fs::remove_dir_all(path).map_err(Error::io(path))?;
 	} else {
-		fs::remove_file(path).map_err(Error::io(path))
+		fs::remove_file(path).map_err(Error::io(path))?;
 	}
+	if let Some(parent) = path.parent() {
+		sync_directory(parent)?;
+	}
+	Ok(())
 }
 
 fn remove_directory(path: &Path) -> Result<()> {
 	match fs::remove_dir_all(path) {
 		Ok(()) => Ok(()),
-		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
 		Err(error) => Err(Error::io(path)(error)),
 	}
 }
 
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<()> {
-	fs::File::open(path)
-		.and_then(|directory| directory.sync_all())
-		.map_err(Error::io(path))
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<()> {
-	Ok(())
+fn write_durable(path: &Path, contents: &[u8]) -> Result<()> {
+	let mut file = fs::File::create(path).map_err(Error::io(path))?;
+	file.write_all(contents).map_err(Error::io(path))?;
+	file.sync_all().map_err(Error::io(path))
 }
 
 fn absolute_from(root: &Path, path: &Path) -> PathBuf {
@@ -366,7 +561,8 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 #[cfg(windows)]
 fn path_bytes(path: &Path) -> Vec<u8> {
 	use std::os::windows::ffi::OsStrExt;
-	path.as_os_str()
+	path
+		.as_os_str()
 		.encode_wide()
 		.flat_map(u16::to_le_bytes)
 		.collect()
@@ -388,7 +584,10 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 	use std::os::windows::ffi::OsStringExt;
 	let wide: Vec<u16> = bytes
 		.chunks_exact(2)
-		.map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+		.filter_map(|pair| match pair {
+			[low, high] => Some(u16::from_le_bytes([*low, *high])),
+			_ => None,
+		})
 		.collect();
 	PathBuf::from(std::ffi::OsString::from_wide(&wide))
 }
@@ -411,7 +610,7 @@ fn write_symlink(path: &Path, target: &Path) -> Result<()> {
 		.or_else(|_| std::os::windows::fs::symlink_dir(target, path))
 	{
 		Ok(()) => Ok(()),
-		Err(error) if error.raw_os_error() == Some(1314) => {
+		Err(error) if matches!(error.raw_os_error(), Some(1314 | 1 | 5)) => {
 			log::warn!(
 				"cannot restore a symbolic link at '{}': {error}; writing its target as a regular file",
 				path.display()
@@ -438,182 +637,226 @@ fn write_symlink(path: &Path, target: &Path) -> Result<()> {
 mod tests {
 	use super::*;
 
-	#[test]
-	fn rollback_restores_existing_and_removes_new_files() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::create_dir_all(root.join("vendor")).unwrap();
-		fs::write(root.join("vendor/old.txt"), "old").unwrap();
-		fs::write(&lock, "old lock").unwrap();
+	struct Fixture {
+		dir: tempfile::TempDir,
+		lock: PathBuf,
+	}
 
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("vendor/old.txt").unwrap();
-		journal.save_project_path("vendor/new.txt").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::write(root.join("vendor/old.txt"), "changed").unwrap();
-		fs::write(root.join("vendor/new.txt"), "new").unwrap();
-		fs::write(&lock, "new lock").unwrap();
+	impl Fixture {
+		fn new() -> Self {
+			let dir = tempfile::tempdir().unwrap();
+			let lock = dir.path().join("state.lock");
+			Self { dir, lock }
+		}
 
-		journal.rollback().unwrap();
-		assert_eq!(
-			fs::read_to_string(root.join("vendor/old.txt")).unwrap(),
-			"old"
-		);
-		assert!(!root.join("vendor/new.txt").exists());
-		assert_eq!(fs::read_to_string(&lock).unwrap(), "old lock");
+		fn path(&self, rel: &str) -> PathBuf {
+			self.dir.path().join(rel)
+		}
 
-		fs::write(root.join("vendor/old.txt"), "changed again").unwrap();
-		fs::write(root.join("vendor/new.txt"), "new again").unwrap();
-		fs::write(&lock, "new lock again").unwrap();
-		journal.rollback().unwrap();
-		assert_eq!(
-			fs::read_to_string(root.join("vendor/old.txt")).unwrap(),
-			"old"
-		);
-		assert!(!root.join("vendor/new.txt").exists());
-		assert_eq!(fs::read_to_string(&lock).unwrap(), "old lock");
+		fn put(&self, rel: &str, content: &str) {
+			let path = self.path(rel);
+			fs::create_dir_all(path.parent().unwrap()).unwrap();
+			fs::write(path, content).unwrap();
+		}
+
+		fn read(&self, rel: &str) -> String {
+			fs::read_to_string(self.path(rel)).unwrap()
+		}
+
+		fn begin(&self, saved: &[&str]) -> Journal {
+			let journal = Journal::begin(self.dir.path(), &self.lock).unwrap();
+			saved
+				.iter()
+				.for_each(|rel| journal.save_project_path(rel).unwrap());
+			journal.save_lock().unwrap();
+			journal
+		}
 	}
 
 	#[test]
-	fn rollback_restores_a_file_when_a_child_was_saved_first() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::write(root.join("node"), "original file").unwrap();
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("node/child").unwrap();
-		journal.save_project_path("node").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::remove_file(root.join("node")).unwrap();
-		fs::create_dir(root.join("node")).unwrap();
-		fs::write(root.join("node/child"), "new child").unwrap();
-		journal.rollback().unwrap();
-		assert_eq!(
-			fs::read_to_string(root.join("node")).unwrap(),
-			"original file"
-		);
+	fn rollback_restores_files_directories_and_the_lock() {
+		let fx = Fixture::new();
+		fx.put("vendor/a.txt", "old");
+		fx.put("tree/x/y.txt", "y");
+		fs::write(&fx.lock, "lock-v1").unwrap();
+		let journal = fx
+			.begin(&["vendor/a.txt", "vendor/new.txt", "tree"])
+			.activate()
+			.unwrap();
+
+		fs::write(fx.path("vendor/a.txt"), "changed").unwrap();
+		fx.put("vendor/new.txt", "n");
+		fs::remove_dir_all(fx.path("tree")).unwrap();
+		fs::write(&fx.lock, "lock-v2").unwrap();
+
+		journal.abort().unwrap();
+		assert_eq!(fx.read("vendor/a.txt"), "old");
+		assert!(!fx.path("vendor/new.txt").exists());
+		assert_eq!(fx.read("tree/x/y.txt"), "y");
+		assert_eq!(fs::read_to_string(&fx.lock).unwrap(), "lock-v1");
+		assert!(!Journal::is_interrupted(fx.dir.path()));
 	}
 
 	#[test]
-	fn rollback_restores_a_replaced_directory_tree() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::create_dir_all(root.join("vendor/tree/nested")).unwrap();
-		fs::write(root.join("vendor/tree/nested/file"), "old").unwrap();
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("vendor/tree").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::remove_dir_all(root.join("vendor/tree")).unwrap();
-		fs::write(root.join("vendor/tree"), "replacement").unwrap();
-		journal.rollback().unwrap();
-		assert_eq!(
-			fs::read_to_string(root.join("vendor/tree/nested/file")).unwrap(),
-			"old"
+	fn rollback_removes_only_directories_that_the_operation_created() {
+		let fx = Fixture::new();
+		fs::create_dir_all(fx.path("existing/empty")).unwrap();
+		let journal = fx
+			.begin(&["existing/empty/new.txt", "fresh/deep/new.txt"])
+			.activate()
+			.unwrap();
+		fx.put("existing/empty/new.txt", "1");
+		fx.put("fresh/deep/new.txt", "2");
+
+		journal.abort().unwrap();
+		assert!(
+			fx.path("existing/empty").is_dir(),
+			"user directories survive"
 		);
-		journal.rollback().unwrap();
-		assert_eq!(
-			fs::read_to_string(root.join("vendor/tree/nested/file")).unwrap(),
-			"old"
-		);
+		assert!(!fx.path("fresh").exists());
 	}
 
 	#[test]
-	fn recovery_is_repeatable_after_a_partial_restore() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::write(root.join("file.txt"), "before").unwrap();
-		fs::write(&lock, "before lock").unwrap();
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("file.txt").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::write(root.join("file.txt"), "after").unwrap();
-		fs::write(&lock, "after lock").unwrap();
+	fn a_child_below_a_file_is_saved_without_errors() {
+		let fx = Fixture::new();
+		fx.put("node", "file");
+		let journal = fx.begin(&["node/child", "node"]).activate().unwrap();
+		fs::remove_file(fx.path("node")).unwrap();
+		fx.put("node/child", "c");
+
 		journal.rollback().unwrap();
-		fs::write(root.join("file.txt"), "damaged after restore").unwrap();
-		fs::write(&lock, "damaged lock").unwrap();
-		drop(journal);
-		assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "before");
-		assert_eq!(fs::read_to_string(&lock).unwrap(), "before lock");
+		assert_eq!(fx.read("node"), "file");
+		journal.rollback().unwrap();
+		assert_eq!(fx.read("node"), "file");
 	}
 
 	#[test]
-	fn nested_missing_markers_restore_the_original_file() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::write(root.join("node"), "original file").unwrap();
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("node").unwrap();
-		journal.save_project_path("node/child").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::remove_file(root.join("node")).unwrap();
-		fs::create_dir(root.join("node")).unwrap();
-		fs::write(root.join("node/child"), "new child").unwrap();
-		journal.rollback().unwrap();
-		assert_eq!(
-			fs::read_to_string(root.join("node")).unwrap(),
-			"original file"
-		);
+	fn saving_a_parent_after_its_child_merges_the_entries() {
+		let fx = Fixture::new();
+		fx.put("d/a.txt", "a");
+		fx.put("d/b.txt", "b");
+		let journal = fx
+			.begin(&["d/a.txt", "d/missing.txt", "d"])
+			.activate()
+			.unwrap();
+		fs::remove_dir_all(fx.path("d")).unwrap();
+		journal.abort().unwrap();
+		assert_eq!(fx.read("d/a.txt"), "a");
+		assert_eq!(fx.read("d/b.txt"), "b");
+		assert!(!fx.path("d/missing.txt").exists());
 	}
 
 	#[test]
-	fn lock_paths_round_trip_without_text_conversion() {
-		let path = Path::new("state/custom.lock");
-		assert_eq!(path_from_bytes(&path_bytes(path)), path);
+	fn an_interrupted_operation_is_recovered_by_the_next_run() {
+		let fx = Fixture::new();
+		fx.put("a.txt", "old");
+		let journal = fx.begin(&["a.txt", "b.txt"]).activate().unwrap();
+		fs::write(fx.path("a.txt"), "half-written").unwrap();
+		fx.put("b.txt", "new");
+		// Simulate an abrupt termination: no rollback, no cleanup.
+		std::mem::forget(journal);
+		assert!(Journal::is_interrupted(fx.dir.path()));
+
+		Journal::recover_interrupted(fx.dir.path(), &fx.lock).unwrap();
+		assert_eq!(fx.read("a.txt"), "old");
+		assert!(!fx.path("b.txt").exists());
+		assert!(!Journal::is_interrupted(fx.dir.path()));
+	}
+
+	#[test]
+	fn recovery_is_repeatable() {
+		let fx = Fixture::new();
+		fx.put("a.txt", "old");
+		let journal = fx.begin(&["a.txt"]).activate().unwrap();
+		fs::write(fx.path("a.txt"), "new").unwrap();
+		journal.rollback().unwrap();
+		fs::write(fx.path("a.txt"), "again").unwrap();
+		journal.rollback().unwrap();
+		assert_eq!(fx.read("a.txt"), "old");
+		journal.abort().unwrap();
+	}
+
+	#[test]
+	fn a_committed_journal_is_only_cleaned_up() {
+		let fx = Fixture::new();
+		fx.put("a.txt", "old");
+		let journal = fx.begin(&["a.txt"]).activate().unwrap();
+		fs::write(fx.path("a.txt"), "new").unwrap();
+		journal.commit().unwrap();
+		assert_eq!(fx.read("a.txt"), "new");
+		assert!(!Journal::is_interrupted(fx.dir.path()));
 	}
 
 	#[cfg(unix)]
 	#[test]
-	fn non_utf8_lock_paths_round_trip() {
-		use std::os::unix::ffi::OsStringExt;
-		let path = PathBuf::from(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
-		assert_eq!(path_from_bytes(&path_bytes(&path)), path);
-	}
-
-	#[test]
-	fn committed_journal_is_cleaned_without_rolling_back() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::write(root.join("file.txt"), "before").unwrap();
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("file.txt").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::write(root.join("file.txt"), "after").unwrap();
-		fs::write(root.join(ACTIVE_DIR).join(COMMITTED_MARKER), b"").unwrap();
+	fn recovery_refuses_to_write_through_symlinked_directories() {
+		let fx = Fixture::new();
+		let journal = fx.begin(&["vendor/keep"]).activate().unwrap();
+		let outside = tempfile::tempdir().unwrap();
+		fs::write(outside.path().join("keep"), "safe").unwrap();
+		std::os::unix::fs::symlink(outside.path(), fx.path("vendor")).unwrap();
+		assert!(journal.rollback().is_err());
+		assert_eq!(
+			fs::read_to_string(outside.path().join("keep")).unwrap(),
+			"safe"
+		);
 		std::mem::forget(journal);
-		Journal::recover_interrupted(root, &lock).unwrap();
-		assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "after");
-		assert!(!root.join(ACTIVE_DIR).exists());
 	}
 
 	#[test]
-	fn begin_recovers_an_interrupted_operation() {
-		let dir = tempfile::tempdir().unwrap();
-		let root = dir.path();
-		let lock = root.join("state.lock");
-		fs::write(root.join("file.txt"), "before").unwrap();
-		fs::write(&lock, "before lock").unwrap();
-		let journal = Journal::begin(root, &lock).unwrap();
-		journal.save_project_path("file.txt").unwrap();
-		journal.save_lock().unwrap();
-		let journal = journal.activate().unwrap();
-		fs::write(root.join("file.txt"), "after").unwrap();
-		fs::write(&lock, "after lock").unwrap();
-		drop(journal);
+	fn a_real_file_named_like_an_old_marker_is_just_a_file() {
+		let fx = Fixture::new();
+		fx.put("d/.missing", "mine");
+		let journal = fx.begin(&["d"]).activate().unwrap();
+		fs::remove_dir_all(fx.path("d")).unwrap();
+		journal.abort().unwrap();
+		assert_eq!(fx.read("d/.missing"), "mine");
+	}
 
-		let _journal = Journal::begin(root, &lock).unwrap();
-		assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "before");
-		assert_eq!(fs::read_to_string(&lock).unwrap(), "before lock");
-		assert!(!root.join(ACTIVE_DIR).exists());
+	#[test]
+	fn a_tampered_manifest_cannot_reach_outside_the_project() {
+		let base = tempfile::tempdir().unwrap();
+		let root = base.path().join("proj");
+		fs::create_dir_all(&root).unwrap();
+		let victim = base.path().join("victim");
+		fs::write(&victim, "precious").unwrap();
+		let lock = root.join("state.lock");
+
+		let journal = Journal::begin(&root, &lock).unwrap();
+		journal.save_lock().unwrap();
+		let active = journal.activate().unwrap();
+		std::mem::forget(active);
+		for line in [
+			"missing ../victim",
+			"present /etc/passwd",
+			"dir ../victim",
+			"missing a/../../victim",
+		] {
+			fs::write(root.join(ACTIVE_DIR).join(MANIFEST), format!("{line}\n")).unwrap();
+			assert!(
+				Journal::recover_interrupted(&root, &lock).is_err(),
+				"{line}"
+			);
+			assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+		}
+	}
+
+	#[test]
+	fn a_journal_of_another_lock_file_is_not_applied() {
+		let fx = Fixture::new();
+		fx.put("keep.txt", "old");
+		let journal = fx.begin(&["keep.txt"]).activate().unwrap();
+		fs::write(fx.path("keep.txt"), "half").unwrap();
+		std::mem::forget(journal);
+
+		let other = fx.path("other.lock");
+		assert!(Journal::recover_interrupted(fx.dir.path(), &other).is_err());
+		assert_eq!(
+			fx.read("keep.txt"),
+			"half",
+			"nothing is restored before the check"
+		);
+		Journal::recover_interrupted(fx.dir.path(), &fx.lock).unwrap();
+		assert_eq!(fx.read("keep.txt"), "old");
 	}
 }

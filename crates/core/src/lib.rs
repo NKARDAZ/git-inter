@@ -9,6 +9,8 @@
 //! * [`backend`] – strategies that deliver file contents (`objects`, `sparse-checkout`).
 //! * [`workspace`] – inspection and atomic modification of the local project directory.
 //! * [`plan`] – conflict-aware planning of what has to change.
+//! * [`journal`] – recovery journal that makes a run atomic.
+//! * [`paths`] – validation and normalization of repository and project paths.
 //! * [`sync`] – the orchestration of a whole run.
 
 pub mod backend;

@@ -9,7 +9,7 @@ use sha2::Sha256;
 use crate::error::{Error, Result};
 
 /// Hash algorithm of a git repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashAlgo {
 	#[default]
 	Sha1,
@@ -35,6 +35,19 @@ impl HashAlgo {
 	}
 }
 
+/// Appends the two hexadecimal digits of `byte` to `out`.
+pub(crate) fn push_hex_byte(out: &mut String, byte: u8, uppercase: bool) {
+	for nibble in [byte >> 4, byte & 0x0f] {
+		// INVARIANT: a nibble is always below 16, so it is a valid hexadecimal digit.
+		let digit = char::from_digit(u32::from(nibble), 16).unwrap_or('0');
+		out.push(if uppercase {
+			digit.to_ascii_uppercase()
+		} else {
+			digit
+		});
+	}
+}
+
 /// Full hexadecimal git object id, always lowercase.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(String);
@@ -53,7 +66,11 @@ impl ObjectId {
 	}
 
 	fn from_digest(digest: &[u8]) -> Self {
-		Self(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+		let mut hex = String::with_capacity(digest.len() * 2);
+		for byte in digest {
+			push_hex_byte(&mut hex, *byte, false);
+		}
+		Self(hex)
 	}
 
 	/// Returns the hexadecimal representation.
@@ -84,7 +101,9 @@ impl Hasher {
 			HashAlgo::Sha1 => Self::Sha1(Sha1::new()),
 			HashAlgo::Sha256 => Self::Sha256(Sha256::new()),
 		};
-		hasher.update(format!("blob {len}\0").as_bytes());
+		hasher.update(b"blob ");
+		hasher.update(len.to_string().as_bytes());
+		hasher.update(b"\0");
 		hasher
 	}
 

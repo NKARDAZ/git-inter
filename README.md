@@ -75,12 +75,12 @@ Synchronize the configured artifacts:
 git inter sync
 ```
 
-These commands create or update `.gitinter` and record the synchronized commit
-in `.gitinter.lock`. Both files are intended to be committed to the project’s
-repository. The default `.git-inter/cache` directory is local working state
-and should be ignored. On Unix, journal files and directory updates are flushed
-before activation and completion; other platforms rely on filesystem rename and
-flush semantics.
+The `source` and `artifact` commands edit `.gitinter`; `sync` records the
+synchronized commits in `.gitinter.lock`. Both files are intended to be
+committed to the project’s repository. The default `.git-inter/cache` directory
+is local working state and should be ignored. On Unix, journal files and
+directory updates are flushed before activation and completion; other platforms
+rely on filesystem rename and flush semantics.
 
 ## Sources
 
@@ -123,7 +123,7 @@ An artifact references an existing source and maps a repository path to a
 project path:
 
 ```shell
-git inter artifact <source-name> <source-path> <target-path>
+git inter artifact <source-name> <source-path> <target-path> [--mixed]
 ```
 
 Examples:
@@ -148,8 +148,44 @@ Remove an artifact by repeating its source name and both paths:
 git inter artifact core README.md vendor/core/README.md --remove
 ```
 
-Removal requires an exact match after path normalization. It does not remove
-the source or files already present in the project.
+Removal requires an exact match after path normalization and wildcard
+expansion; from a section with several sources only the matching `source`
+line is removed. It does not remove
+the source or files already present in the project, but it forgets the
+artifact's base in the lock file, so adding it again starts clean.
+
+## Wildcards, several sources and shared targets
+
+A trailing `*` is the only wildcard. In `source`, `dir/*` selects everything
+inside `dir`; in `target`, `dir/*` places the source inside `dir` under its own
+name:
+
+| `source`    | `target`        | Result                              |
+| ----------- | --------------- | ----------------------------------- |
+| `a/b.md`    | `out/c.md`      | `out/c.md`                          |
+| `a/b.md`    | `out/*`         | `out/b.md`                          |
+| `a/dir`     | `out/*`         | `out/dir/…`                         |
+| `a/dir/*`   | `out` or `out/*` | `out/…` (the contents of `dir`)    |
+
+`source` may be repeated in one `[artifact]` section to copy several elements
+to the same place. Then `target` has to end in `*`, unless every source ends in
+`*` as well:
+
+```ini
+[artifact "ai"]
+  source = "instructions/rust/*"
+  source = "instructions/global.instructions.md"
+  source = "instructions/licensing-and-compliance.instructions.md"
+  target = ".github/instructions/*"
+  mode = mixed
+```
+
+Targets of different artifacts must not overlap. An artifact with
+`mode = mixed` may share its target directory with other `mixed` artifacts;
+they only must not put two things at the same path, which is checked before
+anything is written. Every mapping keeps its own base, so a mixed artifact
+never deletes files that belong to another one or that you added yourself.
+`git inter artifact <source> <path> <target> --mixed` writes such a section.
 
 ## Synchronization
 
@@ -170,7 +206,9 @@ remote `HEAD` when neither is specified. It then updates the local artifacts
 and writes the resolved commit to the lock file. A pinned source always uses
 its configured commit.
 
-Preview the plan without writing project files or changing the lock file. Resolving revisions may still create or update the local cache:
+Preview the plan without writing project files or changing the lock file.
+Resolving revisions may still create or update the local cache. A dry run never
+recovers an interrupted earlier run; it asks you to run `sync` once instead:
 
 ```shell
 git inter sync --dry-run
@@ -214,32 +252,62 @@ See also the [detailed English](docs/synchronization.en-US.md) and
 [Russian](docs/synchronization.ru-RU.md) documentation.
 
 Both backends write upstream blob contents without applying smudge filters or
-line-ending conversion. The sparse backend uses a scratch checkout for path selection but reads the original blobs for output. When comparing a local regular file, it uses
-`git hash-object --path` with the project's Git attributes, so clean filters,
-CRLF/LF conversion, and `working-tree-encoding` do not create false local
-modifications. If Git cannot apply these filters, Inter logs a warning and falls
-back to comparing raw content. Attributes come from the project's current working
-tree and index, not from the upstream commit.
+line-ending conversion. A local file counts as unchanged when either its raw
+bytes or its content after Git's clean filters equal the expected blob, so blobs
+that the project's attributes would normalize (for example CRLF with `eol=lf`)
+are never reported as local modifications. The sparse backend uses a scratch
+checkout for path selection but reads the original blobs for output. When
+comparing a local regular file, it uses `git hash-object --path` with the
+project's Git attributes, so clean filters, CRLF/LF conversion, and
+`working-tree-encoding` do not create false local modifications. For sources in
+the SHA-256 object format the hash is computed through the cache repository of
+the source with the project as its work tree, because Git cannot hash in another
+object format inside an existing repository. If Git cannot apply these filters,
+Inter logs a warning and falls back to comparing raw content. Attributes come
+from the project's current working tree and index, not from the upstream commit.
 
-Before applying changes, Inter saves affected files, directory trees, and the lock file in
-`.git-inter/journal.preparing`, then activates the journal as
-`.git-inter/journal.active`. An ordinary failure rolls the operation back. Recovery keeps the saved copies until the complete state has been restored, so an interrupted recovery can be repeated safely. After an abrupt process termination, the next `sync` restores the saved state before reading the lock file. Do not run multiple Inter processes in the same project concurrently, and do not delete an active journal before recovery.
+Before applying changes, Inter saves affected files, directory trees, and the
+lock file in `.git-inter/journal.preparing`, then activates the journal as
+`.git-inter/journal.active`. An ordinary failure rolls the operation back.
+Recovery keeps the saved copies until the complete state has been restored, so
+an interrupted recovery can be repeated safely. It removes only directories that
+the interrupted run created. After an abrupt process termination, the next
+`sync` restores the saved state before reading the lock file. A second Inter
+process in the same project is refused while one is running
+(`.git-inter/run.lock`; delete it only if no such process exists). Editing
+commands (`source`, `artifact`) take the same lock, recover an interrupted run
+first, and change the configuration and the lock file as one unit. Do not delete
+an active journal before recovery.
 
 The lock file records both the resolved source commit and a separate base commit
 for every exact `source + remote + target` artifact mapping. Adding or changing
 an artifact therefore starts with no previous base instead of inheriting another
-artifact's history. Older lock files remain readable and gain artifact entries
-on their next successful synchronization.
+artifact's history. If the `preserve` policy kept local changes, those paths are
+listed in the lock file (`hold_root`, `hold`) together with the base they really
+belong to, while everything else advances to the new commit. Older lock files
+remain readable and gain artifact entries on their next successful
+synchronization. If the base commit of an artifact can no longer be fetched, the
+run fails and names the lock section to delete.
 
-For portable and safe configurations, Inter rejects `..`, `.git` aliases,
-alternate data streams, reserved Windows device names, trailing dots or spaces,
-and backslashes in repository paths. Artifact targets cannot use the internal
-`.git-inter` directory. Artifact target overlap checks are case-insensitive.
-Executable bits are preserved on Unix and ignored for local comparisons on
-Windows. Windows symbolic links are created when permitted; if the platform or
-privileges do not allow them, links are written as regular files containing the
-target text, matching Git's `core.symlinks=false` behavior. Non-UTF-8 repository
-paths and submodule entries are rejected rather than silently omitted.
+Inter always rejects `..`, `.git` aliases (including `git~1`, trailing dots or
+spaces and Unicode characters that HFS+ ignores), control characters and
+backslashes in repository paths. Names that only Windows cannot represent
+(reserved device names, alternate data streams, trailing dots or spaces) are
+rejected when Inter runs on Windows. Artifact targets cannot use the internal
+`.git-inter` or `.git` directories. Artifact target overlap checks are
+case-insensitive. Symbolic links above the project directory are resolved once
+at start. Inter rejects symbolic links and Windows junctions inside the project
+(in parent directories of project files, caches, locks, and journals) instead of
+writing or deleting through them; it never replaces a link to a directory
+automatically. A symbolic link at a file destination is replaced without
+modifying its target. Executable bits are preserved on Unix and ignored for
+local comparisons on Windows. Windows symbolic links are created when permitted;
+if the platform or privileges do not allow them, links are written as regular
+files containing the target text, matching Git's `core.symlinks=false` behavior.
+Non-UTF-8 repository paths and submodule entries are rejected rather than
+silently omitted: a submodule in a selected tree stops the run before anything
+is written. Paths read from the lock file and from a recovery journal are
+validated like paths from the configuration, and a tampered journal is refused.
 
 ## Configuration
 
@@ -287,13 +355,16 @@ Use another configuration or lock location when needed:
 git inter --config path/to/config --lock path/to/config.lock sync
 ```
 
-Global options must precede the subcommand. Add `--verbose` for debug output.
+Global options may precede or follow the subcommand. Add `--verbose` for debug
+output.
 
 ## Content backends
 
 The default `objects` backend lists selected paths and downloads the required
 Git blobs in batches. The alternative `sparse-checkout` backend materializes
-selected paths in a temporary work tree and reads their original blobs into the project.
+selected paths in a temporary work tree and reads their original blobs into the
+project. It passes one pattern per file to Git, which gets slow for very large
+selections; prefer `objects` for those.
 
 Select a backend for one run:
 

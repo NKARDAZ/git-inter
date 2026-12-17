@@ -2,17 +2,23 @@
 //!
 //! The file is edited textually, so comments and formatting that the user wrote stay intact.
 //! Every result is parsed and validated again before it replaces the original file.
+//!
+//! Every edit holds the project-wide lock of a synchronization and first recovers an
+//! interrupted run, so edits can neither race with a sync nor with each other. Edits that change
+//! the configuration *and* the lock file go through the recovery journal and are all or nothing.
 
 use std::fs;
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, resolve_mapping};
 use crate::error::{Error, Result};
 use crate::gitconfig::{self, Section};
-use crate::lock::Lock;
+use crate::journal::{ActiveJournal, Journal, RunLock};
+use crate::lock::{ArtifactKey, Lock};
 use crate::object::ObjectId;
-use crate::paths;
+use crate::workspace::{create_temporary_file, replace_file, resolve_path};
 
 /// Arguments of `source` without `--remove`.
 #[derive(Debug, Clone, Copy)]
@@ -27,10 +33,12 @@ pub struct SourceRequest<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct ArtifactRequest<'a> {
 	pub source_name: &'a str,
-	/// Path of a file or directory inside the repository.
+	/// Path of a file or directory inside the repository; may end in `*`.
 	pub source_path: &'a str,
-	/// Destination inside the project.
+	/// Destination inside the project; may end in `*`.
 	pub target_path: &'a str,
+	/// Declare the artifact as `mode = mixed`, so that its target may be shared.
+	pub mixed: bool,
 }
 
 /// What `source --remove` did.
@@ -39,8 +47,70 @@ pub struct RemoveSourceOutcome {
 	pub artifacts_removed: usize,
 }
 
+/// An editing session: resolved paths and the project-wide lock.
+struct Session {
+	config_path: PathBuf,
+	lock_path: PathBuf,
+	root: PathBuf,
+	_guard: RunLock,
+}
+
+impl Session {
+	fn open(config_path: &Path, lock_path: &Path) -> Result<Self> {
+		let config_path = resolve_path(config_path)?;
+		let lock_path = resolve_path(lock_path)?;
+		let root = config_path
+			.parent()
+			.ok_or_else(|| Error::io(&config_path)(io::ErrorKind::NotFound.into()))?
+			.to_path_buf();
+		if !root.is_dir() {
+			return Err(Error::io(&root)(io::ErrorKind::NotFound.into()));
+		}
+		let guard = RunLock::acquire(&root)?;
+		Journal::recover_interrupted(&root, &lock_path)?;
+		Ok(Self {
+			config_path,
+			lock_path,
+			root,
+			_guard: guard,
+		})
+	}
+
+	fn read_config(&self) -> Result<String> {
+		fs::read_to_string(&self.config_path).map_err(Error::io(&self.config_path))
+	}
+
+	/// Replaces the configuration and the lock file as one unit: either both change or neither.
+	fn write_config_and_lock(&self, text: &str, lock: &Lock) -> Result<()> {
+		let name = self
+			.config_path
+			.file_name()
+			.and_then(|name| name.to_str())
+			.ok_or_else(|| Error::Config("the configuration file name is not valid UTF-8".to_owned()))?;
+		let journal = Journal::begin(&self.root, &self.lock_path)?;
+		journal.save_project_path(name)?;
+		journal.save_lock()?;
+		let journal = journal.activate()?;
+		let written = write_atomic(&self.config_path, text).and_then(|()| lock.save(&self.lock_path));
+		match written {
+			Ok(()) => journal.commit(),
+			Err(error) => Err(abort_keeping(journal, error)),
+		}
+	}
+}
+
+/// Rolls the journal back and hands the original failure on; a failed rollback is only logged.
+fn abort_keeping(journal: ActiveJournal, error: Error) -> Error {
+	if let Err(rollback_error) = journal.abort() {
+		log::error!("rollback failed: {rollback_error}; run sync again to recover");
+	}
+	error
+}
+
 /// Adds a named source to the configuration.
-pub fn add_source(config_path: &Path, request: &SourceRequest<'_>) -> Result<()> {
+pub fn add_source(config_path: &Path, lock_path: &Path, request: &SourceRequest<'_>) -> Result<()> {
+	let session = Session::open(config_path, lock_path)?;
+	let config_path = session.config_path.as_path();
 	let text = read_or_empty(config_path)?;
 	let config = Config::parse(&text, config_path)?;
 	if config.sources.contains_key(request.name) {
@@ -69,8 +139,14 @@ pub fn add_source(config_path: &Path, request: &SourceRequest<'_>) -> Result<()>
 }
 
 /// Adds an artifact that references an existing source.
-pub fn add_artifact(config_path: &Path, request: &ArtifactRequest<'_>) -> Result<()> {
-	let text = fs::read_to_string(config_path).map_err(Error::io(config_path))?;
+pub fn add_artifact(
+	config_path: &Path,
+	lock_path: &Path,
+	request: &ArtifactRequest<'_>,
+) -> Result<()> {
+	let session = Session::open(config_path, lock_path)?;
+	let config_path = session.config_path.as_path();
+	let text = session.read_config()?;
 	let config = Config::parse(&text, config_path)?;
 	if !config.sources.contains_key(request.source_name) {
 		return Err(Error::Config(format!(
@@ -79,63 +155,82 @@ pub fn add_artifact(config_path: &Path, request: &ArtifactRequest<'_>) -> Result
 		)));
 	}
 
+	let mut entries = vec![
+		("source", request.source_path),
+		("target", request.target_path),
+	];
+	if request.mixed {
+		entries.push(("mode", "mixed"));
+	}
 	let mut block = String::new();
-	gitconfig::write_section(
-		&mut block,
-		"artifact",
-		Some(request.source_name),
-		&[
-			("source", request.source_path),
-			("target", request.target_path),
-		],
-	);
+	gitconfig::write_section(&mut block, "artifact", Some(request.source_name), &entries);
 	let updated = append_section(&text, &block);
 	Config::parse(&updated, config_path)?;
 	write_atomic(config_path, &updated)
 }
 
-/// Removes the artifact matching the source name and both paths exactly after normalization.
-/// The source and files that were already synchronized stay untouched.
+/// Removes the artifact mapping that the source name and both paths describe, exactly after
+/// normalization and wildcard expansion. When the section has other `source` entries only the
+/// matching one is removed. The source and files that were already synchronized stay untouched.
 pub fn remove_artifact(
 	config_path: &Path,
+	lock_path: &Path,
 	source_name: &str,
 	source_path: &str,
 	target_path: &str,
 ) -> Result<()> {
-	let text = fs::read_to_string(config_path).map_err(Error::io(config_path))?;
+	let session = Session::open(config_path, lock_path)?;
+	let config_path = session.config_path.as_path();
+	let text = session.read_config()?;
 	let config = Config::parse(&text, config_path)?;
-	let remote = paths::normalize_remote(source_path)?;
-	let local = paths::normalize_local(target_path)?;
+	let (remote, local) = resolve_mapping(source_path, target_path)?;
 
 	let artifact = config
-        .artifacts
-        .iter()
-        .find(|artifact| {
-            artifact.source == source_name && artifact.remote == remote && artifact.local == local
-        })
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "no artifact matches source '{source_name}', source path '{source_path}' and target '{target_path}'"
-            ))
-        })?;
-
-	let sections = gitconfig::parse(&text, config_path)?;
-	let doomed: Vec<&Section> = sections
+		.artifacts
 		.iter()
-		.filter(|section| section.line == artifact.line)
-		.collect();
-	let updated = delete_sections(&text, &doomed);
+		.find(|artifact| {
+			artifact.source == source_name && artifact.remote == remote && artifact.local == local
+		})
+		.ok_or_else(|| {
+			Error::Config(format!(
+				"no artifact matches source '{source_name}', source path '{source_path}' and target '{target_path}'"
+			))
+		})?;
+
+	let siblings = config
+		.artifacts
+		.iter()
+		.filter(|other| other.line == artifact.line)
+		.count();
+	let updated = if siblings > 1 {
+		delete_lines(&text, &[artifact.entry_line])
+	} else {
+		let sections = gitconfig::parse(&text, config_path)?;
+		let doomed: Vec<&Section> = sections
+			.iter()
+			.filter(|section| section.line == artifact.line)
+			.collect();
+		delete_sections(&text, &doomed)
+	};
 	Config::parse(&updated, config_path)?;
-	write_atomic(config_path, &updated)
+
+	// The base of a removed artifact is forgotten, so that adding it again starts clean.
+	let mut lock = Lock::load(&session.lock_path)?;
+	lock
+		.artifacts
+		.remove(&ArtifactKey::new(source_name, &remote, &local));
+	session.write_config_and_lock(&updated, &lock)
 }
 
-/// Removes a source, all its artifacts and its lock entry. Synchronized files stay untouched.
+/// Removes a source, all its artifacts and its lock entries. Synchronized files stay untouched.
 pub fn remove_source(
 	config_path: &Path,
 	lock_path: &Path,
 	source_name: &str,
 ) -> Result<RemoveSourceOutcome> {
-	let text = fs::read_to_string(config_path).map_err(Error::io(config_path))?;
+	let session = Session::open(config_path, lock_path)?;
+	let config_path = session.config_path.as_path();
+	let text = session.read_config()?;
 	let config = Config::parse(&text, config_path)?;
 	if !config.sources.contains_key(source_name) {
 		return Err(Error::Config(format!(
@@ -154,14 +249,23 @@ pub fn remove_source(
 		.collect();
 	let updated = delete_sections(&text, &doomed);
 	Config::parse(&updated, config_path)?;
-	let mut lock = Lock::load(lock_path)?;
+
+	// The lock is read before anything is written, so that a broken lock changes nothing.
+	let mut lock = Lock::load(&session.lock_path)?;
 	lock.sources.remove(source_name);
-	lock
-		.artifacts
-		.retain(|key, _| key.split('\u{1f}').next() != Some(source_name));
-	let lock_body = lock.render();
-	write_pair_atomic(config_path, &updated, lock_path, &lock_body)?;
+	lock.artifacts.retain(|key, _| key.source != source_name);
+	session.write_config_and_lock(&updated, &lock)?;
 	Ok(RemoveSourceOutcome { artifacts_removed })
+}
+
+/// Removes single lines (1-based) of the text.
+fn delete_lines(text: &str, lines: &[usize]) -> String {
+	text
+		.split_inclusive('\n')
+		.enumerate()
+		.filter(|(index, _)| !lines.contains(&(index + 1)))
+		.map(|(_, line)| line)
+		.collect()
 }
 
 fn append_section(text: &str, section: &str) -> String {
@@ -218,93 +322,25 @@ fn read_or_empty(path: &Path) -> Result<String> {
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
 	let mut content = text.trim_end().to_owned();
 	content.push('\n');
-	let temporary = temporary_path(path);
-	fs::write(&temporary, content).map_err(Error::io(&temporary))?;
-	fs::rename(&temporary, path).map_err(Error::io(path))
-}
-
-fn write_pair_atomic(
-	first: &Path,
-	first_text: &str,
-	second: &Path,
-	second_text: &str,
-) -> Result<()> {
-	let first_temp = temporary_path(first);
-	let second_temp = temporary_path(second);
-	fs::write(&first_temp, first_text).map_err(Error::io(&first_temp))?;
-	if let Err(error) = fs::write(&second_temp, second_text).map_err(Error::io(&second_temp)) {
-		discard(&first_temp);
-		return Err(error);
+	let permissions = fs::metadata(path)
+		.ok()
+		.map(|metadata| metadata.permissions());
+	let (temporary, mut file) = create_temporary_file(path)?;
+	file
+		.write_all(content.as_bytes())
+		.map_err(Error::io(&temporary))?;
+	file.sync_all().map_err(Error::io(&temporary))?;
+	drop(file);
+	if let Some(permissions) = permissions {
+		fs::set_permissions(&temporary, permissions).map_err(Error::io(&temporary))?;
 	}
-	let first_backup = backup_existing(first)?;
-	let second_backup = match backup_existing(second) {
-		Ok(backup) => backup,
-		Err(error) => {
-			restore_backup(first, &first_backup)?;
-			discard(&first_temp);
-			discard(&second_temp);
-			return Err(error);
-		}
-	};
-	let result = fs::rename(&first_temp, first)
-		.map_err(Error::io(first))
-		.and_then(|()| fs::rename(&second_temp, second).map_err(Error::io(second)));
-	if let Err(error) = result {
-		restore_backup(first, &first_backup)?;
-		restore_backup(second, &second_backup)?;
-		discard(&first_temp);
-		discard(&second_temp);
-		return Err(error);
-	}
-	discard(&first_backup);
-	discard(&second_backup);
-	Ok(())
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-	let mut name = path.file_name().unwrap_or_default().to_os_string();
-	name.push(format!(".{}.tmp", std::process::id()));
-	path.with_file_name(name)
-}
-
-fn backup_existing(path: &Path) -> Result<PathBuf> {
-	let backup = path.with_file_name(format!(
-		"{}.{}.backup",
-		path.file_name().unwrap_or_default().to_string_lossy(),
-		std::process::id()
-	));
-	match fs::rename(path, &backup) {
-		Ok(()) => Ok(backup),
-		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PathBuf::new()),
-		Err(error) => Err(Error::io(path)(error)),
-	}
-}
-
-fn restore_backup(path: &Path, backup: &Path) -> Result<()> {
-	if backup.as_os_str().is_empty() {
-		match fs::remove_file(path) {
-			Ok(()) => return Ok(()),
-			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-			Err(error) => return Err(Error::io(path)(error)),
-		}
-	}
-	fs::rename(backup, path).map_err(Error::io(path))
-}
-
-fn discard(path: &Path) {
-	if path.as_os_str().is_empty() {
-		return;
-	}
-	match fs::remove_file(path) {
-		Ok(()) => {}
-		Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-		Err(error) => log::warn!("cannot remove temporary file '{}': {error}", path.display()),
-	}
+	replace_file(&temporary, path)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::path::PathBuf;
 
 	const COMMIT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 
@@ -340,6 +376,7 @@ mod tests {
 		) -> Result<()> {
 			add_source(
 				&self.config(),
+				&self.lock(),
 				&SourceRequest {
 					name,
 					repository,
@@ -352,10 +389,12 @@ mod tests {
 		fn artifact(&self, source_name: &str, source: &str, target: &str) -> Result<()> {
 			add_artifact(
 				&self.config(),
+				&self.lock(),
 				&ArtifactRequest {
 					source_name,
 					source_path: source,
 					target_path: target,
+					mixed: false,
 				},
 			)
 		}
@@ -398,6 +437,21 @@ mod tests {
 		assert!(text.starts_with("# my comment\n[source \"Core\"]"));
 		assert!(text.contains("# trailing"));
 		assert_eq!(Config::load(&fx.config()).unwrap().artifacts.len(), 1);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn adding_a_source_replaces_a_symlink_without_touching_its_target() {
+		let fx = Fixture::new();
+		let target = fx.dir.path().join("outside");
+		let original = "[source \"Old\"]\n  repository = \"https://x/Old\"\n";
+		fs::write(&target, original).unwrap();
+		std::os::unix::fs::symlink(&target, fx.config()).unwrap();
+		fx.source("Core", "https://x/Core", None, None).unwrap();
+		assert_eq!(fs::read_to_string(&target).unwrap(), original);
+		let config = Config::load(&fx.config()).unwrap();
+		assert!(config.sources.contains_key("Core") && config.sources.contains_key("Old"));
+		assert!(!fs::symlink_metadata(fx.config()).unwrap().is_symlink());
 	}
 
 	#[test]
@@ -474,7 +528,7 @@ mod tests {
         )
         .unwrap();
 
-		remove_artifact(&fx.config(), "Core", "/a/", "./one/").unwrap();
+		remove_artifact(&fx.config(), &fx.lock(), "Core", "/a/", "./one/").unwrap();
 
 		let text = fx.text();
 		assert!(text.contains("# header"));
@@ -540,9 +594,95 @@ mod tests {
 			Err(Error::Config(_))
 		));
 		assert!(matches!(
-			remove_artifact(&fx.config(), "Core", "a", "other"),
+			remove_artifact(&fx.config(), &fx.lock(), "Core", "a", "other"),
 			Err(Error::Config(_))
 		));
 		assert_eq!(fx.text(), before);
+	}
+
+	#[test]
+	fn adds_a_mixed_artifact_with_wildcards() {
+		let fx = Fixture::new();
+		fx.source("Core", "https://x/Core", None, None).unwrap();
+		add_artifact(
+			&fx.config(),
+			&fx.lock(),
+			&ArtifactRequest {
+				source_name: "Core",
+				source_path: "rules/*",
+				target_path: ".github/rules/*",
+				mixed: true,
+			},
+		)
+		.unwrap();
+		let config = Config::load(&fx.config()).unwrap();
+		let artifact = config.artifacts.first().unwrap();
+		assert_eq!(
+			(
+				artifact.remote.as_str(),
+				artifact.local.as_str(),
+				artifact.mixed
+			),
+			("rules", ".github/rules", true)
+		);
+		assert!(fx.text().contains("rules/*"));
+	}
+
+	#[test]
+	fn removing_one_source_entry_keeps_the_others() {
+		let fx = Fixture::new();
+		fs::write(
+			fx.config(),
+			"[source \"S\"]\n repository = r\n\n[artifact \"S\"]\n source = a.md\n source = b.md\n source = c/d.md\n target = out/*\n mode = mixed\n",
+		)
+		.unwrap();
+		remove_artifact(&fx.config(), &fx.lock(), "S", "c/d.md", "out/*").unwrap();
+		let text = fx.text();
+		assert!(!text.contains("c/d.md"));
+		assert!(text.contains("source = a.md") && text.contains("source = b.md"));
+		assert_eq!(Config::load(&fx.config()).unwrap().artifacts.len(), 2);
+
+		remove_artifact(&fx.config(), &fx.lock(), "S", "a.md", "out/*").unwrap();
+		remove_artifact(&fx.config(), &fx.lock(), "S", "b.md", "out/b.md").unwrap();
+		let config = Config::load(&fx.config()).unwrap();
+		assert!(config.artifacts.is_empty());
+		assert!(!fx.text().contains("[artifact"));
+	}
+
+	#[test]
+	fn edits_do_not_run_beside_a_synchronization() {
+		let fx = Fixture::new();
+		fs::create_dir_all(fx.dir.path().join(".git-inter")).unwrap();
+		fs::write(fx.dir.path().join(".git-inter/run.lock"), "4242\n").unwrap();
+		assert!(matches!(
+			fx.source("Core", "https://x/Core", None, None),
+			Err(Error::Busy { .. })
+		));
+		assert!(!fx.config().exists());
+	}
+
+	#[test]
+	fn edits_recover_an_interrupted_run_first() {
+		let fx = Fixture::new();
+		fs::write(fx.dir.path().join("keep.txt"), "old").unwrap();
+		let journal = Journal::begin(fx.dir.path(), &fx.lock()).unwrap();
+		journal.save_project_path("keep.txt").unwrap();
+		journal.save_lock().unwrap();
+		let active = journal.activate().unwrap();
+		fs::write(fx.dir.path().join("keep.txt"), "half").unwrap();
+		std::mem::forget(active);
+
+		fx.source("Core", "https://x/Core", None, None).unwrap();
+		assert_eq!(
+			fs::read_to_string(fx.dir.path().join("keep.txt")).unwrap(),
+			"old"
+		);
+		assert!(
+			Config::load(&fx.config())
+				.unwrap()
+				.sources
+				.contains_key("Core")
+		);
+		assert!(!fx.dir.path().join(".git-inter/run.lock").exists());
 	}
 }

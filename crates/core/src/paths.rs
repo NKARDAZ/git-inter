@@ -12,14 +12,53 @@ fn invalid(path: &str, reason: &'static str) -> Error {
 	}
 }
 
+/// Characters that HFS+ ignores when it compares names, so that `.g\u{200c}it` would alias `.git`.
+fn is_hfs_ignorable(c: char) -> bool {
+	matches!(
+		c,
+		'\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+	)
+}
+
+fn is_git_short_name(name: &str) -> bool {
+	name
+		.get(..4)
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case("git~"))
+		&& name
+			.get(4..)
+			.is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Checks one path component.
+///
+/// Names that could alias the `.git` directory or contain control characters are rejected on
+/// every platform. Names that only the Windows filesystem cannot represent (device names,
+/// alternate data streams, trailing dots and spaces) are rejected when the tool runs on Windows,
+/// because only there they cannot be written; other hosts store them without trouble.
 fn check_component(whole: &str, component: &str) -> Result<()> {
 	if component.chars().any(char::is_control) {
 		return Err(invalid(whole, "control characters are not allowed"));
 	}
+	if component.chars().any(is_hfs_ignorable) {
+		return Err(invalid(
+			whole,
+			"ignorable Unicode characters are not allowed",
+		));
+	}
+	let trimmed = component.trim_end_matches([' ', '.']);
+	if trimmed.eq_ignore_ascii_case(".git") || is_git_short_name(trimmed) {
+		return Err(invalid(whole, "'.git' directory aliases are not allowed"));
+	}
+	if cfg!(windows) {
+		check_windows_component(whole, component, trimmed)?;
+	}
+	Ok(())
+}
+
+fn check_windows_component(whole: &str, component: &str, trimmed: &str) -> Result<()> {
 	if component.contains(':') {
 		return Err(invalid(whole, "alternate data streams are not allowed"));
 	}
-	let trimmed = component.trim_end_matches([' ', '.']);
 	if trimmed.is_empty() {
 		return Err(invalid(
 			whole,
@@ -30,16 +69,10 @@ fn check_component(whole: &str, component: &str) -> Result<()> {
 		return Err(invalid(whole, "trailing dots and spaces are not allowed"));
 	}
 	let stem = trimmed.split('.').next().unwrap_or(trimmed);
-	let git_alias = trimmed
-		.get(..4)
-		.is_some_and(|prefix| prefix.eq_ignore_ascii_case("git~"))
-		&& trimmed
-			.get(4..)
-			.is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()));
-	if trimmed.eq_ignore_ascii_case(".git") || git_alias || is_windows_device_name(stem) {
+	if is_windows_device_name(stem) {
 		return Err(invalid(
 			whole,
-			"reserved Windows path components are not allowed",
+			"reserved Windows device names are not allowed",
 		));
 	}
 	Ok(())
@@ -91,14 +124,12 @@ pub fn normalize_local(raw: &str) -> Result<String> {
 		return Err(invalid(raw, "drive prefixes are not allowed"));
 	}
 	let normalized = normalize(&unified)?;
-	if normalized
-		.split('/')
-		.next()
-		.is_some_and(|first| first.eq_ignore_ascii_case(".git-inter"))
-	{
+	if normalized.split('/').next().is_some_and(|first| {
+		first.eq_ignore_ascii_case(".git-inter") || first.eq_ignore_ascii_case(".git")
+	}) {
 		return Err(invalid(
 			raw,
-			"the internal .git-inter directory is reserved",
+			"the internal .git-inter and .git directories are reserved",
 		));
 	}
 	Ok(normalized)
@@ -161,11 +192,16 @@ pub fn parent(path: &str) -> &str {
 	path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
+/// Folds a path the way case-insensitive filesystems compare names.
+pub fn fold(path: &str) -> String {
+	path.to_uppercase()
+}
+
 /// Returns `true` when two local roots are equal or one contains the other.
 /// Case is folded because artifact targets must also be safe on case-insensitive filesystems.
 pub fn overlaps(a: &str, b: &str) -> bool {
-	let a = a.to_uppercase();
-	let b = b.to_uppercase();
+	let a = fold(a);
+	let b = fold(b);
 	is_under(&a, &b) || is_under(&b, &a)
 }
 
@@ -181,15 +217,19 @@ mod tests {
 		assert!(normalize_remote("a/../b").is_err());
 		assert!(normalize_remote("a/.GIT/hooks").is_err());
 		assert!(normalize_remote("a/git~1/hooks").is_err());
+		assert!(normalize_remote("a/.git./hooks").is_err());
+		assert!(normalize_remote("a/.g\u{200c}it/hooks").is_err());
 		assert!(normalize_remote("a\nb").is_err());
-		assert!(normalize_remote("a/file:stream").is_err());
-		assert!(normalize_remote("a/name.").is_err());
-		assert!(normalize_remote("a/name ").is_err());
-		assert!(normalize_remote("a/CON.txt").is_err());
-		assert!(normalize_remote("a/com1").is_err());
 		assert!(normalize_remote("a/communication").is_ok());
 		assert!(normalize_remote("a\\b").is_err());
 		assert!(check_repo_path("a\\..\\outside").is_err());
+	}
+
+	#[test]
+	fn windows_only_names_depend_on_the_host() {
+		for name in ["a/file:stream", "a/name.", "a/name ", "a/CON.txt", "a/com1"] {
+			assert_eq!(normalize_remote(name).is_err(), cfg!(windows), "{name}");
+		}
 	}
 
 	#[test]
@@ -200,6 +240,7 @@ mod tests {
 		assert!(normalize_local("C:/x").is_err());
 		assert!(normalize_local("../x").is_err());
 		assert!(normalize_local(".git-inter/cache").is_err());
+		assert!(normalize_local(".git/config").is_err());
 	}
 
 	#[test]

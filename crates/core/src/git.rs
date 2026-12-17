@@ -20,9 +20,32 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use crate::error::{Error, Result};
 use crate::object::{HashAlgo, ObjectId};
 use crate::paths;
+use crate::workspace::ensure_real_directory;
 
 const REMOTE: &str = "origin";
 const PINS_FILE: &str = "pins";
+
+/// Environment variables that would redirect git to a repository other than the intended one,
+/// for example when the tool is started from inside a git hook.
+const REDIRECTING_ENVIRONMENT: [&str; 8] = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_NAMESPACE",
+	"GIT_PREFIX",
+];
+
+/// Creates a `git` command that is not influenced by a surrounding git invocation.
+pub(crate) fn git_command() -> Command {
+	let mut command = Command::new("git");
+	for variable in REDIRECTING_ENVIRONMENT {
+		command.env_remove(variable);
+	}
+	command
+}
 
 /// Kind of a tree entry as far as this tool is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +67,15 @@ pub struct TreeEntry {
 	pub id: ObjectId,
 }
 
+/// How project files have to be hashed to be comparable with the objects of a source.
+#[derive(Debug, Clone, Copy)]
+pub struct Hashing<'a> {
+	/// Object format of the source repository.
+	pub algo: HashAlgo,
+	/// The cache repository of the source; it already uses `algo`.
+	pub git_dir: &'a Path,
+}
+
 /// Cache repository of a single source.
 #[derive(Debug)]
 pub struct GitRepo {
@@ -60,8 +92,7 @@ impl GitRepo {
 	/// A new repository gets the object format of the remote: the format of `pinned` when a
 	/// commit is given, otherwise the one advertised by the remote itself.
 	pub fn open(dir: &Path, url: &str, pinned: Option<&ObjectId>) -> Result<Self> {
-		let dir = std::path::absolute(dir).map_err(Error::io(dir))?;
-		fs::create_dir_all(&dir).map_err(Error::io(&dir))?;
+		let dir = ensure_real_directory(dir)?;
 
 		let git_dir = dir.join("git");
 		if !git_dir.join("HEAD").is_file() {
@@ -69,7 +100,7 @@ impl GitRepo {
 				Some(commit) => commit.algo(),
 				None => detect_remote_algo(url)?,
 			};
-			let mut command = Command::new("git");
+			let mut command = git_command();
 			command
 				.args(["init", "--bare", "--quiet"])
 				.arg(format!("--object-format={}", algo.git_name()))
@@ -92,6 +123,14 @@ impl GitRepo {
 	/// Hash algorithm of the cache repository.
 	pub fn algo(&self) -> HashAlgo {
 		self.algo
+	}
+
+	/// Parameters for hashing project files in the object format of this repository.
+	pub fn hashing(&self) -> Hashing<'_> {
+		Hashing {
+			algo: self.algo,
+			git_dir: &self.git_dir,
+		}
 	}
 
 	fn read_algo(&self) -> Result<HashAlgo> {
@@ -119,13 +158,16 @@ impl GitRepo {
 			("gc.auto", "0"),
 		];
 		for (key, value) in settings {
-			self.run(&["config", key, value])?;
+			// The value is not part of the label: a repository URL may embed credentials.
+			let mut command = self.command();
+			command.args(["config", key, value]);
+			run_command(command, &format!("config {key}"), None)?;
 		}
 		Ok(())
 	}
 
 	fn command(&self) -> Command {
-		let mut command = Command::new("git");
+		let mut command = git_command();
 		command
 			.arg("--git-dir")
 			.arg(&self.git_dir)
@@ -224,7 +266,10 @@ impl GitRepo {
 		}
 		let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
 		let mut command = self.command();
+		// The same options git itself uses to fetch missing objects of a partial clone.
 		command.args([
+			"-c",
+			"fetch.negotiationAlgorithm=noop",
 			"fetch",
 			REMOTE,
 			"--no-tags",
@@ -251,6 +296,7 @@ impl GitRepo {
 				child,
 				stdin: Some(stdin),
 				stdout: BufReader::new(stdout),
+				header: String::new(),
 			}),
 			_ => Err(Error::GitOutput("cannot capture cat-file pipes".to_owned())),
 		}
@@ -259,9 +305,12 @@ impl GitRepo {
 	/// Materializes exactly the files matching `patterns` of `commit` in the scratch work tree
 	/// and returns its location. Patterns use the non-cone `sparse-checkout` syntax.
 	pub fn checkout_sparse(&self, commit: &ObjectId, patterns: &[String]) -> Result<&Path> {
-		fs::create_dir_all(&self.stage_dir).map_err(Error::io(&self.stage_dir))?;
+		ensure_real_directory(&self.stage_dir)?;
 
-		let input = patterns.join("\n") + "\n";
+		let mut unique: Vec<&str> = patterns.iter().map(String::as_str).collect();
+		unique.sort_unstable();
+		unique.dedup();
+		let input = unique.join("\n") + "\n";
 		let set = self.stage_command(&["sparse-checkout", "set", "--no-cone", "--stdin"]);
 		run_command(set, "sparse-checkout set", Some(input.as_bytes()))?;
 
@@ -287,6 +336,7 @@ pub struct BlobReader {
 	child: Child,
 	stdin: Option<ChildStdin>,
 	stdout: BufReader<ChildStdout>,
+	header: String,
 }
 
 impl BlobReader {
@@ -300,9 +350,12 @@ impl BlobReader {
 			.and_then(|()| stdin.flush())
 			.map_err(Error::GitIo)?;
 
-		let mut header = String::new();
-		self.stdout.read_line(&mut header).map_err(Error::GitIo)?;
-		let size = parse_batch_header(&header, id)?;
+		self.header.clear();
+		self
+			.stdout
+			.read_line(&mut self.header)
+			.map_err(Error::GitIo)?;
+		let size = parse_batch_header(&self.header, id)?;
 
 		let copied = io::copy(&mut (&mut self.stdout).take(size), out).map_err(Error::GitIo)?;
 		if copied != size {
@@ -340,6 +393,9 @@ fn parse_batch_header(header: &str, id: &ObjectId) -> Result<u64> {
 }
 
 /// Runs a prepared command, optionally feeding `input` to stdin, and returns its stdout.
+///
+/// The input is written by a helper thread so that a large input and a large output can never
+/// block each other.
 fn run_command(mut command: Command, label: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
 	command
 		.stdin(if input.is_some() {
@@ -352,14 +408,22 @@ fn run_command(mut command: Command, label: &str, input: Option<&[u8]>) -> Resul
 	log::debug!("running git {label}");
 
 	let mut child = command.spawn().map_err(Error::GitIo)?;
+	let stdin = child.stdin.take();
+	let (write_result, output) = std::thread::scope(|scope| {
+		let writer = scope.spawn(move || match (input, stdin) {
+			(Some(data), Some(mut stdin)) => stdin.write_all(data),
+			_ => Ok(()),
+		});
+		let output = child.wait_with_output();
+		let written = writer
+			.join()
+			.unwrap_or_else(|_| Err(io::Error::other("the stdin writer thread panicked")));
+		(written, output)
+	});
+	let output = output.map_err(Error::GitIo)?;
+
 	// A write error is only reported when git itself succeeded; otherwise git's own message is
 	// more useful than a broken pipe.
-	let write_result = match (input, child.stdin.take()) {
-		(Some(data), Some(mut stdin)) => stdin.write_all(data),
-		_ => Ok(()),
-	};
-	let output = child.wait_with_output().map_err(Error::GitIo)?;
-
 	if !output.status.success() {
 		return Err(Error::Git {
 			command: label.to_owned(),
@@ -371,27 +435,101 @@ fn run_command(mut command: Command, label: &str, input: Option<&[u8]>) -> Resul
 	Ok(output.stdout)
 }
 
-/// Hashes a project file as Git would hash it on check-in, using the source repository's
-/// object format. Attribute lookup is rooted at the project, not at the cache repository.
-pub fn hash_local_file(root: &Path, rel: &str, path: &Path, algo: HashAlgo) -> Result<ObjectId> {
-	let mut command = Command::new("git");
+/// Builds `git hash-object` for project files.
+///
+/// Sources in the default SHA-1 format are hashed inside the project itself, so that its
+/// attributes, filters and configuration apply. Git ignores `-c extensions.objectformat` for an
+/// existing repository, so other formats are hashed through the cache repository of the source
+/// (which has the right format) with the project as its work tree.
+fn hash_command(root: &Path, hashing: Hashing<'_>, in_project: bool) -> Command {
+	let mut command = git_command();
+	command.current_dir(root);
+	if !in_project {
+		command
+			.arg("--git-dir")
+			.arg(hashing.git_dir)
+			.arg("--work-tree")
+			.arg(root);
+	}
+	command.arg("hash-object");
+	command
+}
+
+fn hash_modes(hashing: Hashing<'_>) -> &'static [bool] {
+	match hashing.algo {
+		HashAlgo::Sha1 => &[true, false],
+		HashAlgo::Sha256 => &[false],
+	}
+}
+
+/// Hashes a project file as Git would hash it on check-in, using the object format of the
+/// source repository. Attribute lookup is rooted at the project.
+pub fn hash_local_file(
+	root: &Path,
+	rel: &str,
+	path: &Path,
+	hashing: Hashing<'_>,
+) -> Result<ObjectId> {
+	let mut last_error = None;
+	for &in_project in hash_modes(hashing) {
+		let mut command = hash_command(root, hashing, in_project);
+		command.arg("--path").arg(rel).arg(path);
+		match run_command(command, "hash-object", None)
+			.and_then(|output| ObjectId::parse(&String::from_utf8_lossy(&output)))
+		{
+			Ok(id) if id.algo() == hashing.algo => return Ok(id),
+			Ok(id) => {
+				last_error = Some(Error::GitOutput(format!(
+					"hash-object returned {id}, which has the wrong object format"
+				)));
+			}
+			Err(error) => last_error = Some(error),
+		}
+	}
+	Err(last_error.unwrap_or_else(|| Error::GitOutput("no hashing mode is available".to_owned())))
+}
+
+/// Hashes many project files with one git process. Fails when the batch cannot be guaranteed to
+/// behave like [`hash_local_file`]; callers then hash the files one by one.
+pub fn hash_local_files(root: &Path, rels: &[&str], hashing: Hashing<'_>) -> Result<Vec<ObjectId>> {
+	let in_project = hashing.algo == HashAlgo::Sha1;
+	// `--stdin-paths` resolves names against the top of the work tree, so a project that lives in
+	// a subdirectory of a larger repository cannot be hashed this way.
+	if in_project && !is_worktree_top(root) {
+		return Err(Error::GitOutput(
+			"the project is not at the top of its work tree".to_owned(),
+		));
+	}
+	let mut command = hash_command(root, hashing, in_project);
+	command.arg("--stdin-paths");
+	let input = rels.join("\n") + "\n";
+	let output = run_command(command, "hash-object (batch)", Some(input.as_bytes()))?;
+	let ids = String::from_utf8_lossy(&output)
+		.lines()
+		.map(ObjectId::parse)
+		.collect::<Result<Vec<_>>>()?;
+	if ids.len() != rels.len() || ids.iter().any(|id| id.algo() != hashing.algo) {
+		return Err(Error::GitOutput("unexpected hash-object output".to_owned()));
+	}
+	Ok(ids)
+}
+
+/// Returns `true` when `root` is outside of any repository or at the top of its work tree.
+fn is_worktree_top(root: &Path) -> bool {
+	let mut command = git_command();
 	command
 		.current_dir(root)
-		.args([
-			"-c",
-			&format!("extensions.objectformat={}", algo.git_name()),
-		])
-		.args(["hash-object", "--path"])
-		.arg(rel)
-		.arg(path);
-	let output = run_command(command, "hash-object", None)?;
-	ObjectId::parse(&String::from_utf8_lossy(&output))
+		.args(["rev-parse", "--show-prefix"]);
+	match run_command(command, "rev-parse --show-prefix", None) {
+		Ok(output) => String::from_utf8_lossy(&output).trim().is_empty(),
+		Err(_) => true,
+	}
 }
 
 /// Asks the remote which object format it uses; an empty repository is assumed to be SHA-1.
 fn detect_remote_algo(url: &str) -> Result<HashAlgo> {
 	for pattern in [Some("HEAD"), None] {
-		let mut command = Command::new("git");
+		let mut command = git_command();
 		command.arg("ls-remote").arg(url);
 		if let Some(pattern) = pattern {
 			command.arg(pattern);
@@ -500,5 +638,15 @@ mod tests {
 			Err(Error::ObjectMissing(_))
 		));
 		assert!(parse_batch_header("garbage\n", &id).is_err());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn large_input_and_output_do_not_deadlock() {
+		let mut command = Command::new("cat");
+		command.arg("-");
+		let data = vec![b'x'; 4 * 1024 * 1024];
+		let output = run_command(command, "cat", Some(&data)).unwrap();
+		assert_eq!(output.len(), data.len());
 	}
 }
