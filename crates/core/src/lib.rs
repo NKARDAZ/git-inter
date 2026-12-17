@@ -12,6 +12,7 @@
 //! * [`journal`] – recovery journal that makes a run atomic.
 //! * [`paths`] – validation and normalization of repository and project paths.
 //! * [`sync`] – the orchestration of a whole run.
+//! * [`tree`] – read-only repository tree inspection through the blobless cache.
 
 pub mod backend;
 pub mod config;
@@ -25,4 +26,5 @@ pub mod object;
 pub mod paths;
 pub mod plan;
 pub mod sync;
+pub mod tree;
 pub mod workspace;

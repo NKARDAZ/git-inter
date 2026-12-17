@@ -67,6 +67,18 @@ pub struct TreeEntry {
 	pub id: ObjectId,
 }
 
+/// One entry of a complete repository tree, including directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryTreeEntry {
+	/// Path relative to the repository root.
+	pub path: String,
+	/// Git object type: `tree`, `blob` or `commit` for a submodule.
+	pub object_type: String,
+	/// Six-digit Git tree mode.
+	pub mode: String,
+	pub id: ObjectId,
+}
+
 /// How project files have to be hashed to be comparable with the objects of a source.
 #[derive(Debug, Clone, Copy)]
 pub struct Hashing<'a> {
@@ -257,6 +269,12 @@ impl GitRepo {
 		}
 		let output = self.run(&args)?;
 		parse_ls_tree(&output, path)
+	}
+
+	/// Lists the complete tree, including directories, without reading blob contents.
+	pub fn list_repository_tree(&self, commit: &ObjectId) -> Result<Vec<RepositoryTreeEntry>> {
+		let output = self.run(&["ls-tree", "-r", "-t", "-z", "--full-tree", commit.as_str()])?;
+		parse_repository_tree(&output)
 	}
 
 	/// Downloads the given blobs in a single request.
@@ -544,37 +562,84 @@ fn detect_remote_algo(url: &str) -> Result<HashAlgo> {
 	Ok(HashAlgo::Sha1)
 }
 
+/// Parses the NUL-separated output of `git ls-tree -r -t -z`.
+pub(crate) fn parse_repository_tree(raw: &[u8]) -> Result<Vec<RepositoryTreeEntry>> {
+	let mut entries = Vec::new();
+	for record in raw
+		.split(|byte| *byte == 0)
+		.filter(|record| !record.is_empty())
+	{
+		let (meta, path) = split_ls_tree_record(record)?;
+		let (mode, object_type, id) = parse_ls_tree_metadata(meta)?;
+		if !matches!(
+			mode,
+			"040000" | "100644" | "100664" | "100755" | "120000" | "160000"
+		) {
+			return Err(Error::GitOutput(format!(
+				"unsupported mode {mode} for '{path}'"
+			)));
+		}
+		let expected_type = if mode == "160000" {
+			"commit"
+		} else if mode == "040000" {
+			"tree"
+		} else {
+			"blob"
+		};
+		if object_type != expected_type {
+			return Err(Error::GitOutput(format!(
+				"mode {mode} does not match object type {object_type} for '{path}'"
+			)));
+		}
+		entries.push(RepositoryTreeEntry {
+			path: path.to_owned(),
+			object_type: object_type.to_owned(),
+			mode: mode.to_owned(),
+			id: ObjectId::parse(id)?,
+		});
+	}
+	Ok(entries)
+}
+
+/// Splits one NUL-terminated `ls-tree` record into metadata and a validated UTF-8 path.
+fn split_ls_tree_record(record: &[u8]) -> Result<(&str, &str)> {
+	let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+		return Err(Error::GitOutput("ls-tree record without a tab".to_owned()));
+	};
+	let (meta, name) = record.split_at(tab);
+	let name = name.get(1..).unwrap_or_default();
+	let meta = std::str::from_utf8(meta)
+		.map_err(|_| Error::GitOutput("ls-tree metadata is not UTF-8".to_owned()))?;
+	let path = std::str::from_utf8(name).map_err(|_| {
+		Error::GitOutput(format!(
+			"repository entry has a non-UTF-8 path: {}",
+			String::from_utf8_lossy(name)
+		))
+	})?;
+	paths::check_repo_path(path)?;
+	Ok((meta, path))
+}
+
+/// Parses the mode, object type and object id fields of an `ls-tree` record.
+fn parse_ls_tree_metadata(meta: &str) -> Result<(&str, &str, &str)> {
+	let mut fields = meta.split(' ');
+	match (fields.next(), fields.next(), fields.next(), fields.next()) {
+		(Some(mode), Some(object_type), Some(id), None) => Ok((mode, object_type, id)),
+		_ => Err(Error::GitOutput(format!(
+			"malformed ls-tree record '{meta}'"
+		))),
+	}
+}
+
 /// Parses the NUL-separated output of `git ls-tree -r -z`.
 pub(crate) fn parse_ls_tree(raw: &[u8], remote: &str) -> Result<Vec<TreeEntry>> {
 	let mut entries = Vec::new();
 	for record in raw.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
-		let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
-			return Err(Error::GitOutput("ls-tree record without a tab".to_owned()));
-		};
-		let (meta, name) = record.split_at(tab);
-		let name = name.get(1..).unwrap_or_default();
-
-		let meta = std::str::from_utf8(meta)
-			.map_err(|_| Error::GitOutput("ls-tree metadata is not UTF-8".to_owned()))?;
-		let mut fields = meta.split(' ');
-		let (Some(mode), Some(_kind), Some(id), None) =
-			(fields.next(), fields.next(), fields.next(), fields.next())
-		else {
-			return Err(Error::GitOutput(format!(
-				"malformed ls-tree record '{meta}'"
-			)));
-		};
-
-		let path = std::str::from_utf8(name).map_err(|_| {
-			Error::GitOutput(format!(
-				"repository entry has a non-UTF-8 path: {}",
-				String::from_utf8_lossy(name)
-			))
-		})?;
+		let (meta, path) = split_ls_tree_record(record)?;
+		let (mode, _kind, id) = parse_ls_tree_metadata(meta)?;
 		if !paths::is_under(path, remote) {
 			continue;
 		}
-		paths::check_repo_path(path)?;
 
 		let kind = match mode {
 			"100644" | "100664" => EntryKind::File { executable: false },
@@ -618,6 +683,41 @@ mod tests {
 				("src/mod", EntryKind::Submodule),
 			]
 		);
+	}
+
+	#[test]
+	fn parses_complete_repository_tree_output() {
+		let raw = format!(
+			"040000 tree {ID_A}\tsrc\0100755 blob {ID_B}\tsrc/run.sh\0120000 blob {ID_A}\tsrc/link\0160000 commit {ID_B}\tsrc/mod\0"
+		);
+		let entries = parse_repository_tree(raw.as_bytes()).unwrap();
+		let summary: Vec<_> = entries
+			.iter()
+			.map(|entry| {
+				(
+					entry.path.as_str(),
+					entry.mode.as_str(),
+					entry.object_type.as_str(),
+				)
+			})
+			.collect();
+		assert_eq!(
+			summary,
+			[
+				("src", "040000", "tree"),
+				("src/run.sh", "100755", "blob"),
+				("src/link", "120000", "blob"),
+				("src/mod", "160000", "commit"),
+			]
+		);
+	}
+
+	#[test]
+	fn rejects_inconsistent_repository_tree_records() {
+		let wrong_type = format!("040000 blob {ID_A}\tsrc\0");
+		assert!(parse_repository_tree(wrong_type.as_bytes()).is_err());
+		let unsupported = format!("100600 blob {ID_A}\tsrc/a\0");
+		assert!(parse_repository_tree(unsupported.as_bytes()).is_err());
 	}
 
 	#[test]

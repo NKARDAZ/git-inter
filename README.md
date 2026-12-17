@@ -214,6 +214,53 @@ anything is written. Every mapping keeps its own base, so a mixed artifact
 never deletes files that belong to another one or that you added yourself.
 `git inter artifact <source> <path> <target> --mixed` writes such a section.
 
+## Repository tree inspection
+
+Inspect the complete file tree of a configured source without downloading file
+contents. Inter resolves the source's pinned commit, branch or tag, or remote
+`HEAD`, using the same shallow `blob:none` cache as synchronization:
+
+```shell
+git inter tree graphics --json
+```
+
+The JSON document contains `schema_version`, `source`, the resolved `commit`,
+`entry_count`, and a flat `entries` array in Git tree order. Each entry has a
+repository-relative `path`, `kind` (`directory`, `file`, `symlink`, or
+`submodule`), six-digit Git `mode`, and object `id`. Directories are included,
+so consumers can construct either a hierarchical tree or a flat path picker.
+Symbolic links and submodules are reported as entries; their targets and
+contents are not read.
+
+```json
+{
+  "schema_version": 1,
+  "source": "graphics",
+  "commit": "47ed5c41d4c0956293c3c6b7091f5ff0b96f996e",
+  "entries": [
+    {
+      "path": "design",
+      "kind": "directory",
+      "mode": "040000",
+      "id": "8f4ed03432f30c504d9b95d7a57ba8aeb7861076"
+    },
+    {
+      "path": "design/logo.svg",
+      "kind": "file",
+      "mode": "100644",
+      "id": "950ddbbd87f70356e400dbd9eb234b9447dfccab"
+    }
+  ],
+  "entry_count": 2
+}
+```
+
+Without `--json`, the command prints the resolved commit and tab-separated
+mode/path lines. Use `--locked` to inspect the source commit recorded in the
+lock file instead of resolving its configured revision. `--cache-dir` overrides
+the configured cache location. Tree inspection does not change project files
+or the lock file, but it may create or update the repository cache.
+
 ## Synchronization
 
 Synchronize every configured source:
@@ -414,6 +461,7 @@ git inter artifact <source-name> <source-path> <target-path>
 git inter artifact <source-name> -m <source-path>... <target-path> [--mixed]
 git inter artifact <source-name> --add-source <new-source-path> <anchor-source-path> [anchor-target-path]
 git inter artifact <source-name> <source-path> <target-path> --remove
+git inter tree <source-name> [--json] [--locked] [--cache-dir <path>]
 git inter sync [sources...] [--locked] [--dry-run]
                [--on-conflict <policy>] [--backend <backend>]
                [--cache-dir <path>]

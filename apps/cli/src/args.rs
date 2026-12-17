@@ -33,6 +33,26 @@ pub enum Command {
 	Source(SourceArgs),
 	/// Add an artifact, or remove the exact artifact with --remove.
 	Artifact(ArtifactArgs),
+	/// List the repository tree of a configured source without downloading file contents.
+	Tree(TreeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TreeArgs {
+	/// Name of the configured source to inspect.
+	pub source_name: String,
+
+	/// Write a machine-readable JSON document to standard output.
+	#[arg(long)]
+	pub json: bool,
+
+	/// Use the commit from the lock file instead of resolving the configured revision.
+	#[arg(long)]
+	pub locked: bool,
+
+	/// Directory for cached repositories; overrides the configuration.
+	#[arg(long)]
+	pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -274,6 +294,29 @@ mod tests {
 		assert!(
 			Cli::try_parse_from(["git-inter", "artifact", "Core", "a", "b", "out", "--remove"]).is_err()
 		);
+	}
+
+	#[test]
+	fn parses_tree_json_options() {
+		let cli = Cli::try_parse_from([
+			"git-inter",
+			"tree",
+			"graphics",
+			"--json",
+			"--locked",
+			"--cache-dir",
+			".cache/inter",
+		])
+		.unwrap();
+		assert!(matches!(
+			cli.command,
+			Command::Tree(TreeArgs {
+				ref source_name,
+				json: true,
+				locked: true,
+				cache_dir: Some(ref cache_dir),
+			}) if source_name == "graphics" && cache_dir == &PathBuf::from(".cache/inter")
+		));
 	}
 
 	#[test]

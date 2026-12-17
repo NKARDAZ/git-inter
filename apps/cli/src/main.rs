@@ -10,6 +10,7 @@ use git_inter_core::edit::{
 };
 use git_inter_core::error::{Error, Result};
 use git_inter_core::sync::{self, SyncOptions};
+use git_inter_core::tree::{self, TreeOptions};
 use git_inter_core::workspace::resolve_path;
 
 fn init_logger(verbose: bool) {
@@ -54,6 +55,23 @@ fn execute(cli: Cli) -> Result<()> {
 			cache_dir: args.cache_dir,
 		})
 		.map(drop),
+		Command::Tree(args) => {
+			let report = tree::inspect(&TreeOptions {
+				config_path,
+				lock_path,
+				source: args.source_name,
+				locked: args.locked,
+				cache_dir: args.cache_dir,
+			})?;
+			if args.json {
+				return tree::write_json(&report, std::io::stdout().lock());
+			}
+			log::info!("{}: {}", report.source, report.commit);
+			for entry in &report.entries {
+				log::info!("{}\t{}", entry.mode, entry.path);
+			}
+			Ok(())
+		}
 		Command::Source(args) => {
 			if args.remove {
 				let outcome = edit::remove_source(&config_path, &lock_path, &args.name)?;

@@ -107,15 +107,7 @@ pub fn run(options: &SyncOptions) -> Result<SyncReport> {
 	let mut lock = Lock::load(&lock_path)?;
 	let selected = select_sources(&config, &options.sources)?;
 
-	let cache_dir = resolve_path(&match options
-		.cache_dir
-		.as_ref()
-		.or(config.settings.cache_dir.as_ref())
-	{
-		Some(dir) => root.join(dir),
-		None => root.join(DEFAULT_CACHE_DIR),
-	})?;
-	check_cache_dir(&root, &cache_dir, &config)?;
+	let cache_dir = cache_directory(&root, &config, options.cache_dir.as_ref())?;
 	let backend = options.backend.unwrap_or(config.settings.backend);
 
 	if selected.is_empty() {
@@ -295,11 +287,25 @@ fn describe(report: &SyncReport) -> String {
 	)
 }
 
-fn project_root(config_path: &Path) -> PathBuf {
+pub(crate) fn project_root(config_path: &Path) -> PathBuf {
 	match config_path.parent() {
 		Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
 		_ => PathBuf::from("."),
 	}
+}
+
+/// Resolves and validates the configured cache location without creating it.
+pub(crate) fn cache_directory(
+	root: &Path,
+	config: &Config,
+	override_dir: Option<&PathBuf>,
+) -> Result<PathBuf> {
+	let cache_dir = resolve_path(&match override_dir.or(config.settings.cache_dir.as_ref()) {
+		Some(dir) => root.join(dir),
+		None => root.join(DEFAULT_CACHE_DIR),
+	})?;
+	check_cache_dir(root, &cache_dir, config)?;
+	Ok(cache_dir)
 }
 
 fn select_sources<'a>(config: &'a Config, requested: &'a [String]) -> Result<Vec<&'a str>> {
@@ -358,12 +364,12 @@ fn check_cache_dir(root: &Path, cache_dir: &Path, config: &Config) -> Result<()>
 }
 
 /// Creates the cache directory and makes it ignore itself in the surrounding git repository.
-fn ensure_cache_dir(cache_dir: &Path) -> Result<()> {
+pub(crate) fn ensure_cache_dir(cache_dir: &Path) -> Result<()> {
 	ensure_ignored_directory(cache_dir).map(drop)
 }
 
 /// Relative local paths of the project are resolved against the project root.
-fn resolve_repository(root: &Path, repository: &str) -> String {
+pub(crate) fn resolve_repository(root: &Path, repository: &str) -> String {
 	let repository = repository.trim();
 	if !repository.contains("://") {
 		let candidate = root.join(repository);
@@ -454,7 +460,7 @@ fn prepare_artifact(
 	plan_artifact(&spec, &upstream, snapshot, &context.workspace)
 }
 
-fn resolve_commit(
+pub(crate) fn resolve_commit(
 	repo: &GitRepo,
 	name: &str,
 	source: &Source,
