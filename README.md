@@ -143,6 +143,32 @@ git inter artifact core "" vendor/core
 The source must be registered before adding its artifacts. Target paths must
 stay inside the project and must not overlap other artifact targets.
 
+Create one artifact with several source paths by using `-m`. The last path is
+their common target:
+
+```shell
+git inter artifact core -m instructions/rust/* instructions/global.md LICENSE \
+  .github/* --mixed
+```
+
+Add a source path to an existing artifact immediately after another source
+path, which acts as an anchor:
+
+```shell
+git inter artifact core --add-source instructions/licensing.md instructions/global.md
+```
+
+If the anchor source path occurs more than once for the named source, append
+the existing artifact's target path to select it:
+
+```shell
+git inter artifact core --add-source instructions/licensing.md instructions/global.md \
+  .github/*
+```
+
+The new source uses the target and other settings of the selected artifact.
+The operation validates the resulting configuration before changing the file.
+
 Remove an artifact by repeating its source name and both paths:
 
 ```shell
@@ -385,6 +411,8 @@ git inter sync --cache-dir .cache/inter
 git inter source <name> <repository> [branch] [commit]
 git inter source <name> --remove
 git inter artifact <source-name> <source-path> <target-path>
+git inter artifact <source-name> -m <source-path>... <target-path> [--mixed]
+git inter artifact <source-name> --add-source <new-source-path> <anchor-source-path> [anchor-target-path]
 git inter artifact <source-name> <source-path> <target-path> --remove
 git inter sync [sources...] [--locked] [--dry-run]
                [--on-conflict <policy>] [--backend <backend>]

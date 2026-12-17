@@ -60,20 +60,37 @@ pub struct ArtifactArgs {
 	/// Name of the source the artifact belongs to.
 	pub source_name: String,
 
-	/// Path of a file or directory inside the repository (empty string: the whole tree).
-	/// A trailing `/*` selects everything inside the directory.
-	pub source_path: String,
+	/// Source path, or the new source path with --add-source.
+	#[arg(required_unless_present = "multiple")]
+	pub source_path: Option<String>,
 
-	/// Destination path inside the project. A trailing `/*` places the source inside that
-	/// directory under its own name.
-	pub target_path: String,
+	/// Target path, or the existing source path used as an anchor with --add-source.
+	#[arg(required_unless_present = "multiple")]
+	pub target_path: Option<String>,
+
+	/// Target path of the anchor; required when its source path occurs more than once.
+	#[arg(requires = "add_source", conflicts_with = "remove")]
+	pub anchor_target_path: Option<String>,
+
+	/// Create one artifact from several source paths followed by their common target path.
+	#[arg(
+		short = 'm',
+		value_name = "PATH",
+		num_args = 2..,
+		conflicts_with_all = ["remove", "add_source"]
+	)]
+	pub multiple: Option<Vec<String>>,
+
+	/// Add a source path after an existing source path in an artifact.
+	#[arg(long, conflicts_with_all = ["remove", "multiple"])]
+	pub add_source: bool,
 
 	/// Allow the target to be shared with other artifacts that are `mixed` as well.
-	#[arg(long, conflicts_with = "remove")]
+	#[arg(long, conflicts_with_all = ["remove", "add_source"])]
 	pub mixed: bool,
 
 	/// Remove the artifact matching all three path arguments.
-	#[arg(long)]
+	#[arg(long, conflicts_with_all = ["multiple", "add_source"])]
 	pub remove: bool,
 }
 
@@ -179,15 +196,84 @@ mod tests {
 		])
 		.unwrap();
 		assert!(matches!(
-						cli.command,
-						Command::Artifact(ArtifactArgs {
-										ref source_name,
-										ref source_path,
-										ref target_path,
-										mixed: false,
-										remove: true,
-						}) if source_name == "Core" && source_path == "assets/ui" && target_path == "vendor/ui"
+			cli.command,
+			Command::Artifact(ArtifactArgs {
+				ref source_name,
+				source_path: Some(ref source_path),
+				target_path: Some(ref target_path),
+				mixed: false,
+				remove: true,
+				..
+			}) if source_name == "Core" && source_path == "assets/ui" && target_path == "vendor/ui"
 		));
+	}
+
+	#[test]
+	fn parses_multiple_sources_and_anchored_source_addition() {
+		let cli = Cli::try_parse_from([
+			"git-inter",
+			"artifact",
+			"Core",
+			"-m",
+			"assets/ui",
+			"assets/icons",
+			"vendor/*",
+			"--mixed",
+		])
+		.unwrap();
+		assert!(matches!(
+			cli.command,
+			Command::Artifact(ArtifactArgs {
+				multiple: Some(ref paths),
+				source_path: None,
+				target_path: None,
+				mixed: true,
+				..
+			}) if *paths == ["assets/ui", "assets/icons", "vendor/*"]
+		));
+
+		let cli = Cli::try_parse_from([
+			"git-inter",
+			"artifact",
+			"Core",
+			"--add-source",
+			"assets/new",
+			"assets/ui",
+			"vendor/*",
+		])
+		.unwrap();
+		assert!(matches!(
+			cli.command,
+			Command::Artifact(ArtifactArgs {
+				source_path: Some(ref source_path),
+				target_path: Some(ref anchor_path),
+				anchor_target_path: Some(ref anchor_target),
+				add_source: true,
+				..
+			}) if source_path == "assets/new" && anchor_path == "assets/ui" && anchor_target == "vendor/*"
+		));
+	}
+
+	#[test]
+	fn rejects_incomplete_or_conflicting_artifact_arguments() {
+		assert!(Cli::try_parse_from(["git-inter", "artifact", "Core"]).is_err());
+		assert!(Cli::try_parse_from(["git-inter", "artifact", "Core", "-m", "one"]).is_err());
+		assert!(
+			Cli::try_parse_from([
+				"git-inter",
+				"artifact",
+				"Core",
+				"-m",
+				"one",
+				"out/*",
+				"--add-source",
+			])
+			.is_err()
+		);
+		assert!(Cli::try_parse_from(["git-inter", "artifact", "Core", "a", "b", "out"]).is_err());
+		assert!(
+			Cli::try_parse_from(["git-inter", "artifact", "Core", "a", "b", "out", "--remove"]).is_err()
+		);
 	}
 
 	#[test]

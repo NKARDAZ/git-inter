@@ -29,7 +29,7 @@ pub struct SourceRequest<'a> {
 	pub commit: Option<&'a str>,
 }
 
-/// Arguments of `artifact` without `--remove`.
+/// Arguments of `artifact` without `--remove` or `--add-source`.
 #[derive(Debug, Clone, Copy)]
 pub struct ArtifactRequest<'a> {
 	pub source_name: &'a str,
@@ -39,6 +39,30 @@ pub struct ArtifactRequest<'a> {
 	pub target_path: &'a str,
 	/// Declare the artifact as `mode = mixed`, so that its target may be shared.
 	pub mixed: bool,
+}
+
+/// Arguments for creating an artifact with several source entries.
+#[derive(Debug, Clone, Copy)]
+pub struct ArtifactSourcesRequest<'a> {
+	pub source_name: &'a str,
+	/// Paths of files or directories inside the repository; may end in `*`.
+	pub source_paths: &'a [&'a str],
+	/// Destination inside the project; may end in `*`.
+	pub target_path: &'a str,
+	/// Declare the artifact as `mode = mixed`, so that its target may be shared.
+	pub mixed: bool,
+}
+
+/// Arguments of `artifact --add-source`.
+#[derive(Debug, Clone, Copy)]
+pub struct AddArtifactSourceRequest<'a> {
+	pub source_name: &'a str,
+	/// New path to insert into an existing artifact.
+	pub source_path: &'a str,
+	/// Existing source path after which the new path is inserted.
+	pub anchor_source_path: &'a str,
+	/// Target of the anchor, needed when its source path is not unique.
+	pub anchor_target_path: Option<&'a str>,
 }
 
 /// What `source --remove` did.
@@ -144,6 +168,24 @@ pub fn add_artifact(
 	lock_path: &Path,
 	request: &ArtifactRequest<'_>,
 ) -> Result<()> {
+	add_artifact_sources(
+		config_path,
+		lock_path,
+		&ArtifactSourcesRequest {
+			source_name: request.source_name,
+			source_paths: &[request.source_path],
+			target_path: request.target_path,
+			mixed: request.mixed,
+		},
+	)
+}
+
+/// Adds one artifact with one or more source entries that share a target.
+pub fn add_artifact_sources(
+	config_path: &Path,
+	lock_path: &Path,
+	request: &ArtifactSourcesRequest<'_>,
+) -> Result<()> {
 	let session = Session::open(config_path, lock_path)?;
 	let config_path = session.config_path.as_path();
 	let text = session.read_config()?;
@@ -155,10 +197,16 @@ pub fn add_artifact(
 		)));
 	}
 
-	let mut entries = vec![
-		("source", request.source_path),
-		("target", request.target_path),
-	];
+	if request.source_paths.is_empty() {
+		return Err(Error::Config(
+			"an artifact needs at least one source path".to_owned(),
+		));
+	}
+	let mut entries = Vec::with_capacity(request.source_paths.len() + 2);
+	for &source_path in request.source_paths {
+		entries.push(("source", source_path));
+	}
+	entries.push(("target", request.target_path));
 	if request.mixed {
 		entries.push(("mode", "mixed"));
 	}
@@ -167,6 +215,132 @@ pub fn add_artifact(
 	let updated = append_section(&text, &block);
 	Config::parse(&updated, config_path)?;
 	write_atomic(config_path, &updated)
+}
+
+/// Adds a source entry immediately after an existing source entry in an artifact section.
+///
+/// The source path alone identifies the anchor when it is unique for the named source. If it
+/// occurs in more than one artifact, the target path is required to select one of them.
+pub fn add_artifact_source(
+	config_path: &Path,
+	lock_path: &Path,
+	request: &AddArtifactSourceRequest<'_>,
+) -> Result<()> {
+	let session = Session::open(config_path, lock_path)?;
+	let config_path = session.config_path.as_path();
+	let text = session.read_config()?;
+	let config = Config::parse(&text, config_path)?;
+	if !config.sources.contains_key(request.source_name) {
+		return Err(Error::Config(format!(
+			"source '{}' is not defined; add it with `git-inter source` first",
+			request.source_name
+		)));
+	}
+
+	let anchor_identity = source_identity(request.anchor_source_path)?;
+	let anchor_mapping = request
+		.anchor_target_path
+		.map(|target| resolve_mapping(request.anchor_source_path, target))
+		.transpose()?;
+	let sections = gitconfig::parse(&text, config_path)?;
+	let mut matches = Vec::new();
+
+	for section in sections.iter().filter(|section| {
+		section.name == "artifact" && section.subsection.as_deref() == Some(request.source_name)
+	}) {
+		let Some(target) = section.entries.iter().find(|entry| entry.key == "target") else {
+			continue;
+		};
+		matches.extend(matching_source_lines(
+			section,
+			&target.value,
+			&anchor_identity,
+			anchor_mapping.as_ref(),
+		)?);
+	}
+
+	let anchor_line = match matches.as_slice() {
+		[] => {
+			let target = request
+				.anchor_target_path
+				.map_or_else(String::new, |target| format!(" and target path '{target}'"));
+			return Err(Error::Config(format!(
+				"no artifact of source '{}' matches source path '{}'{target}",
+				request.source_name, request.anchor_source_path
+			)));
+		}
+		[line] => *line,
+		_ if request.anchor_target_path.is_none() => {
+			return Err(Error::Config(format!(
+				"source path '{}' occurs more than once in source '{}'; specify the existing artifact's target path",
+				request.anchor_source_path, request.source_name
+			)));
+		}
+		_ => {
+			return Err(Error::Config(format!(
+				"source path '{}' and target path '{}' do not identify one source entry in source '{}'",
+				request.anchor_source_path,
+				request.anchor_target_path.unwrap_or_default(),
+				request.source_name
+			)));
+		}
+	};
+
+	let updated = insert_source_after(&text, anchor_line, request.source_path)?;
+	Config::parse(&updated, config_path)?;
+	write_atomic(config_path, &updated)
+}
+
+/// Finds source entries in one section that match the normalized anchor and optional mapping.
+fn matching_source_lines(
+	section: &Section,
+	target: &str,
+	anchor_identity: &(String, bool),
+	anchor_mapping: Option<&(String, String)>,
+) -> Result<Vec<usize>> {
+	let mut matches = Vec::new();
+	for entry in section.entries.iter().filter(|entry| entry.key == "source") {
+		if source_identity(&entry.value)? != *anchor_identity {
+			continue;
+		}
+		let candidate_mapping = anchor_mapping
+			.map(|_| resolve_mapping(&entry.value, target))
+			.transpose()?;
+		if candidate_mapping.as_ref() != anchor_mapping {
+			continue;
+		}
+		matches.push(entry.line);
+	}
+	Ok(matches)
+}
+
+/// Returns the normalized repository path and whether the source selects its contents.
+fn source_identity(source: &str) -> Result<(String, bool)> {
+	let contents = source == "*" || source.ends_with("/*");
+	let (remote, _) = resolve_mapping(source, "")?;
+	Ok((remote, contents))
+}
+
+/// Inserts a serialized source entry after a 1-based line number, retaining its indentation.
+fn insert_source_after(text: &str, line: usize, source_path: &str) -> Result<String> {
+	let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+	let anchor = lines
+		.get(line.saturating_sub(1))
+		.ok_or_else(|| Error::Config("the source anchor line is outside the configuration".to_owned()))?;
+	let indentation: String = anchor
+		.chars()
+		.take_while(|character| matches!(character, ' ' | '\t'))
+		.collect();
+	let newline = if anchor.ends_with("\r\n") {
+		"\r\n"
+	} else {
+		"\n"
+	};
+	let mut entry = String::new();
+	gitconfig::write_entry(&mut entry, "source", source_path);
+	let entry = format!("{indentation}{entry}{newline}");
+	lines.insert(line, entry);
+	Ok(lines.concat())
 }
 
 /// Removes the artifact mapping that the source name and both paths describe, exactly after
@@ -423,6 +597,35 @@ mod tests {
 	}
 
 	#[test]
+	fn creates_an_artifact_with_several_sources() {
+		let fx = Fixture::new();
+		fx.source("Core", "https://x/Core", None, None).unwrap();
+		add_artifact_sources(
+			&fx.config(),
+			&fx.lock(),
+			&ArtifactSourcesRequest {
+				source_name: "Core",
+				source_paths: &["instructions/rust/*", "instructions/global.md", "LICENSE"],
+				target_path: ".github/*",
+				mixed: true,
+			},
+		)
+		.unwrap();
+
+		let text = fx.text();
+		let artifact = text.split("[artifact \"Core\"]").nth(1).unwrap();
+		let sources: Vec<_> = artifact
+			.lines()
+			.filter(|line| line.trim_start().starts_with("source ="))
+			.collect();
+		assert_eq!(sources.len(), 3);
+		assert!(sources.first().unwrap().contains("instructions/rust/*"));
+		assert!(sources.get(1).unwrap().contains("instructions/global.md"));
+		assert!(sources.get(2).unwrap().contains("LICENSE"));
+		assert_eq!(Config::load(&fx.config()).unwrap().artifacts.len(), 3);
+	}
+
+	#[test]
 	fn adding_an_artifact_keeps_source_comments() {
 		let fx = Fixture::new();
 		fs::write(
@@ -647,6 +850,101 @@ mod tests {
 		let config = Config::load(&fx.config()).unwrap();
 		assert!(config.artifacts.is_empty());
 		assert!(!fx.text().contains("[artifact"));
+	}
+
+	#[test]
+	fn adds_a_source_after_a_unique_anchor() {
+		let fx = Fixture::new();
+		fs::write(
+			fx.config(),
+			"[source \"S\"]\n repository = r\n\n[artifact \"S\"]\n\tsource = a.md # keep\n\tsource = c.md\n\ttarget = out/*\n\tmode = mixed\n",
+		)
+		.unwrap();
+		add_artifact_source(
+			&fx.config(),
+			&fx.lock(),
+			&AddArtifactSourceRequest {
+				source_name: "S",
+				source_path: "b # 1.md",
+				anchor_source_path: "/a.md/",
+				anchor_target_path: None,
+			},
+		)
+		.unwrap();
+
+		let text = fx.text();
+		assert!(text.contains("\tsource = a.md # keep\n\tsource = \"b # 1.md\"\n\tsource = c.md"));
+		let config = Config::load(&fx.config()).unwrap();
+		let remotes: Vec<_> = config
+			.artifacts
+			.iter()
+			.map(|artifact| artifact.remote.as_str())
+			.collect();
+		assert_eq!(remotes, ["a.md", "b # 1.md", "c.md"]);
+	}
+
+	#[test]
+	fn source_anchor_requires_a_target_when_it_is_ambiguous() {
+		let fx = Fixture::new();
+		fs::write(
+			fx.config(),
+			"[source \"S\"]\n repository = r\n\n[artifact \"S\"]\n source = a.md\n target = first/*\n mode = mixed\n\n[artifact \"S\"]\n source = a.md\n target = second/*\n mode = mixed\n",
+		)
+		.unwrap();
+		let before = fx.text();
+		let request = AddArtifactSourceRequest {
+			source_name: "S",
+			source_path: "b.md",
+			anchor_source_path: "a.md",
+			anchor_target_path: None,
+		};
+		let error = add_artifact_source(&fx.config(), &fx.lock(), &request).unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("specify the existing artifact's target path")
+		);
+		assert_eq!(fx.text(), before);
+
+		add_artifact_source(
+			&fx.config(),
+			&fx.lock(),
+			&AddArtifactSourceRequest {
+				anchor_target_path: Some("second/*"),
+				..request
+			},
+		)
+		.unwrap();
+		let text = fx.text();
+		assert!(text.contains("source = a.md\n source = \"b.md\"\n target = second/*"));
+		assert!(!text.contains("source = a.md\n source = \"b.md\"\n target = first/*"));
+	}
+
+	#[test]
+	fn source_anchor_distinguishes_wildcards_and_rejects_invalid_additions() {
+		let fx = Fixture::new();
+		fs::write(
+			fx.config(),
+			"[source \"S\"]\n repository = r\n\n[artifact \"S\"]\n source = a/*\n source = b.md\n target = out/*\n mode = mixed\n",
+		)
+		.unwrap();
+		let before = fx.text();
+		let missing = AddArtifactSourceRequest {
+			source_name: "S",
+			source_path: "c.md",
+			anchor_source_path: "a",
+			anchor_target_path: None,
+		};
+		assert!(add_artifact_source(&fx.config(), &fx.lock(), &missing).is_err());
+		assert_eq!(fx.text(), before);
+
+		let invalid = AddArtifactSourceRequest {
+			source_path: "../escape",
+			anchor_source_path: "a/*",
+			..missing
+		};
+		assert!(add_artifact_source(&fx.config(), &fx.lock(), &invalid).is_err());
+		assert_eq!(fx.text(), before);
 	}
 
 	#[test]

@@ -5,7 +5,9 @@ use std::process::ExitCode;
 
 use args::{Cli, Command, default_lock_path};
 use clap::Parser;
-use git_inter_core::edit::{self, ArtifactRequest, SourceRequest};
+use git_inter_core::edit::{
+	self, AddArtifactSourceRequest, ArtifactRequest, ArtifactSourcesRequest, SourceRequest,
+};
 use git_inter_core::error::{Error, Result};
 use git_inter_core::sync::{self, SyncOptions};
 use git_inter_core::workspace::resolve_path;
@@ -82,41 +84,95 @@ fn execute(cli: Cli) -> Result<()> {
 		}
 		Command::Artifact(args) => {
 			if args.remove {
+				let source_path = required_artifact_path(args.source_path, "source")?;
+				let target_path = required_artifact_path(args.target_path, "target")?;
 				edit::remove_artifact(
 					&config_path,
 					&lock_path,
 					&args.source_name,
-					&args.source_path,
-					&args.target_path,
+					&source_path,
+					&target_path,
 				)?;
 				log::info!(
 					"removed artifact '{}' -> '{}' from source '{}'",
-					args.source_path,
-					args.target_path,
+					source_path,
+					target_path,
 					args.source_name
 				);
 				log::info!("files that were already synchronized stay in the project");
 				return Ok(());
 			}
-			edit::add_artifact(
-				&config_path,
-				&lock_path,
-				&ArtifactRequest {
-					source_name: &args.source_name,
-					source_path: &args.source_path,
-					target_path: &args.target_path,
-					mixed: args.mixed,
-				},
-			)?;
+			if args.add_source {
+				let source_path = required_artifact_path(args.source_path, "new source")?;
+				let anchor_source_path = required_artifact_path(args.target_path, "anchor source")?;
+				edit::add_artifact_source(
+					&config_path,
+					&lock_path,
+					&AddArtifactSourceRequest {
+						source_name: &args.source_name,
+						source_path: &source_path,
+						anchor_source_path: &anchor_source_path,
+						anchor_target_path: args.anchor_target_path.as_deref(),
+					},
+				)?;
+				log::info!(
+					"added source path '{}' after '{}' in source '{}'",
+					source_path,
+					anchor_source_path,
+					args.source_name
+				);
+				return Ok(());
+			}
+			let (source_paths, target_path) = match args.multiple {
+				Some(mut paths) => {
+					let target_path = paths
+						.pop()
+						.ok_or_else(|| Error::Config("a target path is required with -m".to_owned()))?;
+					(paths, target_path)
+				}
+				None => {
+					let source_path = required_artifact_path(args.source_path, "source")?;
+					let target_path = required_artifact_path(args.target_path, "target")?;
+					(vec![source_path], target_path)
+				}
+			};
+			let source_paths: Vec<&str> = source_paths.iter().map(String::as_str).collect();
+			if let [source_path] = source_paths.as_slice() {
+				edit::add_artifact(
+					&config_path,
+					&lock_path,
+					&ArtifactRequest {
+						source_name: &args.source_name,
+						source_path,
+						target_path: &target_path,
+						mixed: args.mixed,
+					},
+				)?;
+			} else {
+				edit::add_artifact_sources(
+					&config_path,
+					&lock_path,
+					&ArtifactSourcesRequest {
+						source_name: &args.source_name,
+						source_paths: &source_paths,
+						target_path: &target_path,
+						mixed: args.mixed,
+					},
+				)?;
+			}
 			log::info!(
-				"added '{}' -> '{}' from source '{}'; run `git-inter sync` to fetch it",
-				args.source_path,
-				args.target_path,
+				"added {} source path(s) -> '{}' from source '{}'; run `git-inter sync` to fetch them",
+				source_paths.len(),
+				target_path,
 				args.source_name
 			);
 			Ok(())
 		}
 	}
+}
+
+fn required_artifact_path(path: Option<String>, role: &str) -> Result<String> {
+	path.ok_or_else(|| Error::Config(format!("a {role} path is required")))
 }
 
 fn main() -> ExitCode {

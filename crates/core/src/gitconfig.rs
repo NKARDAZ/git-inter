@@ -206,17 +206,23 @@ pub fn write_section(
 	out.push_str("]\n");
 	for (key, value) in entries {
 		out.push_str("  ");
-		out.push_str(key);
-		out.push_str(" = \"");
-		out.push_str(
-			&value
-				.replace('\\', "\\\\")
-				.replace('"', "\\\"")
-				.replace('\n', "\\n")
-				.replace('\t', "\\t"),
-		);
-		out.push_str("\"\n");
+		write_entry(out, key, value);
+		out.push('\n');
 	}
+}
+
+/// Appends a key and its quoted value without indentation or a trailing newline.
+pub fn write_entry(out: &mut String, key: &str, value: &str) {
+	out.push_str(key);
+	out.push_str(" = \"");
+	out.push_str(
+		&value
+			.replace('\\', "\\\\")
+			.replace('"', "\\\"")
+			.replace('\n', "\\n")
+			.replace('\t', "\\t"),
+	);
+	out.push('"');
 }
 
 #[cfg(test)]
