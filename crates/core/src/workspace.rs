@@ -210,6 +210,25 @@ pub fn ensure_real_directory(path: &Path) -> Result<PathBuf> {
 	Ok(absolute)
 }
 
+/// Creates a directory and a `.gitignore` that excludes its local working state.
+pub fn ensure_ignored_directory(path: &Path) -> Result<PathBuf> {
+	let directory = ensure_real_directory(path)?;
+	let ignore = directory.join(".gitignore");
+	match OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.open(&ignore)
+	{
+		Ok(mut file) => {
+			use std::io::Write;
+			file.write_all(b"*\n").map_err(Error::io(&ignore))?;
+		}
+		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+		Err(error) => return Err(Error::io(&ignore)(error)),
+	}
+	Ok(directory)
+}
+
 /// Creates a unique temporary sibling without following an existing filesystem entry.
 pub fn create_temporary_file(destination: &Path) -> Result<(PathBuf, File)> {
 	let parent = destination.parent().unwrap_or_else(|| Path::new("."));

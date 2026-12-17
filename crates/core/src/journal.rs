@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::paths;
 use crate::workspace::{
-	Workspace, ensure_real_directory, is_absent, is_real_directory, sync_directory,
+	Workspace, ensure_ignored_directory, ensure_real_directory, is_absent, is_real_directory,
+	sync_directory,
 };
 
 const PREPARING_DIR: &str = ".git-inter/journal.preparing";
@@ -50,7 +51,7 @@ pub struct RunLock {
 impl RunLock {
 	/// Takes the project-wide lock, or fails when another process holds it.
 	pub fn acquire(root: &Path) -> Result<Self> {
-		let directory = ensure_real_directory(&root.join(".git-inter"))?;
+		let directory = ensure_ignored_directory(&root.join(".git-inter"))?;
 		let path = directory.join(RUN_LOCK_FILE);
 		match fs::OpenOptions::new()
 			.write(true)
@@ -671,6 +672,24 @@ mod tests {
 			journal.save_lock().unwrap();
 			journal
 		}
+	}
+
+	#[test]
+	fn the_internal_directory_ignores_its_working_state() {
+		let fx = Fixture::new();
+		let lock = RunLock::acquire(fx.dir.path()).unwrap();
+		let ignore = fx.path(".git-inter/.gitignore");
+		assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
+
+		fs::write(&ignore, "custom\n").unwrap();
+		drop(lock);
+		let lock = RunLock::acquire(fx.dir.path()).unwrap();
+		assert_eq!(fs::read_to_string(&ignore).unwrap(), "custom\n");
+		drop(lock);
+
+		let cache = fx.path(".git-inter/cache");
+		crate::workspace::ensure_ignored_directory(&cache).unwrap();
+		assert_eq!(fs::read(cache.join(".gitignore")).unwrap(), b"*\n");
 	}
 
 	#[test]

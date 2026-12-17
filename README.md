@@ -77,8 +77,9 @@ git inter sync
 
 The `source` and `artifact` commands edit `.gitinter`; `sync` records the
 synchronized commits in `.gitinter.lock`. Both files are intended to be
-committed to the project’s repository. The default `.git-inter/cache` directory
-is local working state and should be ignored. On Unix, journal files and
+committed to the project’s repository. The `.git-inter` directory and the
+default `.git-inter/cache` directory contain local working state; Inter creates
+a `.gitignore` containing `*` in each of them. On Unix, journal files and
 directory updates are flushed before activation and completion; other platforms
 rely on filesystem rename and flush semantics.
 

@@ -8,8 +8,6 @@
 //!    file. A failure restores the saved state.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backend::{ContentProvider, ObjectsProvider, SparseProvider};
@@ -24,7 +22,9 @@ use crate::plan::{
 	ArtifactPlan, ArtifactSpec, BaseSnapshot, PlannedWrite, WriteKind, plan_artifact,
 	register_local_path,
 };
-use crate::workspace::{Workspace, canonicalize, ensure_real_directory, resolve_path};
+use crate::workspace::{
+	Workspace, canonicalize, ensure_ignored_directory, ensure_real_directory, resolve_path,
+};
 
 const DEFAULT_CACHE_DIR: &str = ".git-inter/cache";
 
@@ -359,17 +359,7 @@ fn check_cache_dir(root: &Path, cache_dir: &Path, config: &Config) -> Result<()>
 
 /// Creates the cache directory and makes it ignore itself in the surrounding git repository.
 fn ensure_cache_dir(cache_dir: &Path) -> Result<()> {
-	ensure_real_directory(cache_dir)?;
-	let ignore = cache_dir.join(".gitignore");
-	match fs::OpenOptions::new()
-		.write(true)
-		.create_new(true)
-		.open(&ignore)
-	{
-		Ok(mut file) => file.write_all(b"*\n").map_err(Error::io(&ignore)),
-		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-		Err(error) => Err(Error::io(&ignore)(error)),
-	}
+	ensure_ignored_directory(cache_dir).map(drop)
 }
 
 /// Relative local paths of the project are resolved against the project root.
@@ -602,6 +592,7 @@ fn log_plan(source: &PreparedSource<'_>) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::fs;
 	use std::process::Command;
 
 	struct Fixture {
