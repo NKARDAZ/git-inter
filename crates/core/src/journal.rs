@@ -471,16 +471,8 @@ fn copy_path(source: &Path, destination: &Path) -> Result<()> {
 		let target = fs::read_link(source).map_err(Error::io(source))?;
 		write_symlink(destination, &target)?;
 	} else if metadata.is_file() {
-		fs::copy(source, destination)
-			.map(drop)
-			.map_err(Error::io(source))?;
+		copy_file(source, destination)?;
 		fs::set_permissions(destination, metadata.permissions()).map_err(Error::io(destination))?;
-		// Windows rejects FlushFileBuffers on a handle without write access.
-		fs::OpenOptions::new()
-			.write(true)
-			.open(destination)
-			.and_then(|file| file.sync_all())
-			.map_err(Error::io(destination))?;
 	} else if is_real_directory(&metadata) {
 		ensure_real_directory(destination)?;
 		for entry in fs::read_dir(source).map_err(Error::io(source))? {
@@ -537,6 +529,18 @@ fn remove_directory(path: &Path) -> Result<()> {
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
 		Err(error) => Err(Error::io(path)(error)),
 	}
+}
+
+/// Copies the bytes of a file and flushes them to disk.
+///
+/// The flush happens on the handle that wrote the data: Windows refuses to flush a handle that
+/// was opened for reading only, and a copy of a read-only file is read-only as well. The
+/// permissions of the original are applied afterwards.
+fn copy_file(source: &Path, destination: &Path) -> Result<()> {
+	let mut input = fs::File::open(source).map_err(Error::io(source))?;
+	let mut output = fs::File::create(destination).map_err(Error::io(destination))?;
+	io::copy(&mut input, &mut output).map_err(Error::io(destination))?;
+	output.sync_all().map_err(Error::io(destination))
 }
 
 fn write_durable(path: &Path, contents: &[u8]) -> Result<()> {
@@ -672,24 +676,6 @@ mod tests {
 			journal.save_lock().unwrap();
 			journal
 		}
-	}
-
-	#[test]
-	fn the_internal_directory_ignores_its_working_state() {
-		let fx = Fixture::new();
-		let lock = RunLock::acquire(fx.dir.path()).unwrap();
-		let ignore = fx.path(".git-inter/.gitignore");
-		assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
-
-		fs::write(&ignore, "custom\n").unwrap();
-		drop(lock);
-		let lock = RunLock::acquire(fx.dir.path()).unwrap();
-		assert_eq!(fs::read_to_string(&ignore).unwrap(), "custom\n");
-		drop(lock);
-
-		let cache = fx.path(".git-inter/cache");
-		crate::workspace::ensure_ignored_directory(&cache).unwrap();
-		assert_eq!(fs::read(cache.join(".gitignore")).unwrap(), b"*\n");
 	}
 
 	#[test]
@@ -877,5 +863,54 @@ mod tests {
 		);
 		Journal::recover_interrupted(fx.dir.path(), &fx.lock).unwrap();
 		assert_eq!(fx.read("keep.txt"), "old");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn read_only_files_are_backed_up_and_restored_with_their_permissions() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let fx = Fixture::new();
+		fx.put("locked.txt", "old");
+		fs::set_permissions(fx.path("locked.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+		let journal = fx.begin(&["locked.txt"]).activate().unwrap();
+		fs::remove_file(fx.path("locked.txt")).unwrap();
+		journal.abort().unwrap();
+		assert_eq!(fx.read("locked.txt"), "old");
+		let mode = fs::metadata(fx.path("locked.txt"))
+			.unwrap()
+			.permissions()
+			.mode();
+		assert_eq!(mode & 0o777, 0o444);
+	}
+
+	#[test]
+	fn the_lock_file_is_saved_even_when_it_is_read_only() {
+		let fx = Fixture::new();
+		fs::write(&fx.lock, "lock-v1").unwrap();
+		let mut permissions = fs::metadata(&fx.lock).unwrap().permissions();
+		permissions.set_readonly(true);
+		fs::set_permissions(&fx.lock, permissions).unwrap();
+		let journal = fx.begin(&[]).activate().unwrap();
+		journal.abort().unwrap();
+		assert_eq!(fs::read_to_string(&fx.lock).unwrap(), "lock-v1");
+	}
+
+	#[test]
+	fn the_internal_directory_ignores_its_working_state() {
+		let fx = Fixture::new();
+		let lock = RunLock::acquire(fx.dir.path()).unwrap();
+		let ignore = fx.path(".git-inter/.gitignore");
+		assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
+
+		fs::write(&ignore, "custom\n").unwrap();
+		drop(lock);
+		let lock = RunLock::acquire(fx.dir.path()).unwrap();
+		assert_eq!(fs::read_to_string(&ignore).unwrap(), "custom\n");
+		drop(lock);
+
+		let cache = fx.path(".git-inter/cache");
+		crate::workspace::ensure_ignored_directory(&cache).unwrap();
+		assert_eq!(fs::read(cache.join(".gitignore")).unwrap(), b"*\n");
 	}
 }
