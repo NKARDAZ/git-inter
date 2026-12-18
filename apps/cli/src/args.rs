@@ -81,15 +81,15 @@ pub struct ArtifactArgs {
 	pub source_name: String,
 
 	/// Source path, or the new source path with --add-source.
-	#[arg(required_unless_present = "multiple")]
+	#[arg(required_unless_present = "multiple", conflicts_with = "multiple")]
 	pub source_path: Option<String>,
 
 	/// Target path, or the existing source path used as an anchor with --add-source.
-	#[arg(required_unless_present = "multiple")]
+	#[arg(required_unless_present = "multiple", conflicts_with = "multiple")]
 	pub target_path: Option<String>,
 
 	/// Target path of the anchor; required when its source path occurs more than once.
-	#[arg(requires = "add_source", conflicts_with = "remove")]
+	#[arg(requires = "add_source", conflicts_with_all = ["remove", "multiple"])]
 	pub anchor_target_path: Option<String>,
 
 	/// Create one artifact from several source paths followed by their common target path.
@@ -291,6 +291,13 @@ mod tests {
 			.is_err()
 		);
 		assert!(Cli::try_parse_from(["git-inter", "artifact", "Core", "a", "b", "out"]).is_err());
+		// Loose paths beside -m would be dropped silently, so they are an error.
+		assert!(
+			Cli::try_parse_from(["git-inter", "artifact", "Core", "stray", "-m", "a", "out"]).is_err()
+		);
+		assert!(
+			Cli::try_parse_from(["git-inter", "artifact", "Core", "x", "y", "-m", "a", "out"]).is_err()
+		);
 		assert!(
 			Cli::try_parse_from(["git-inter", "artifact", "Core", "a", "b", "out", "--remove"]).is_err()
 		);

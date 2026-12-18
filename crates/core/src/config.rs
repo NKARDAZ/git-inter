@@ -167,6 +167,7 @@ impl Config {
 		for artifact in &self.artifacts {
 			validate_artifact_source(artifact, &self.sources)?;
 		}
+		validate_unique_mappings(&self.artifacts)?;
 		for (index, first) in self.artifacts.iter().enumerate() {
 			validate_target_overlaps(first, self.artifacts.iter().skip(index + 1))?;
 		}
@@ -239,6 +240,25 @@ fn validate_artifact_source(artifact: &Artifact, sources: &BTreeMap<String, Sour
 		"line {}: artifact refers to the unknown source '{}'",
 		artifact.line, artifact.source
 	)))
+}
+
+/// The same repository path mapped to the same project path twice is never intended, even
+/// between `mixed` artifacts.
+fn validate_unique_mappings(artifacts: &[Artifact]) -> Result<()> {
+	let mut seen = BTreeMap::new();
+	for artifact in artifacts {
+		let key = (&artifact.source, &artifact.remote, &artifact.local);
+		if let Some(first) = seen.insert(key, artifact.entry_line) {
+			return Err(Error::Config(format!(
+				"the source path '{}' of source '{}' is mapped to '{}' twice (lines {first} and {})",
+				artifact.remote,
+				artifact.source,
+				display_local(&artifact.local),
+				artifact.entry_line
+			)));
+		}
+	}
+	Ok(())
 }
 
 fn validate_target_overlaps<'a>(
@@ -674,5 +694,14 @@ mod tests {
 		assert!(parse(&unknown).is_err());
 		let twice = format!("{head} source = a.md\n target = o\n target = p\n");
 		assert!(parse(&twice).is_err());
+	}
+
+	#[test]
+	fn the_same_mapping_twice_is_rejected_even_when_mixed() {
+		let head = "[source \"s\"]\n repository = r\n[artifact \"s\"]\n";
+		let twice = format!("{head} source = a.md\n source = ./a.md\n target = out/*\n mode = mixed\n");
+		assert!(parse(&twice).is_err());
+		let apart = format!("{head} source = a.md\n source = b.md\n target = out/*\n mode = mixed\n");
+		assert!(parse(&apart).is_ok());
 	}
 }

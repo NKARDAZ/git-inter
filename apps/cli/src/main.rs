@@ -66,11 +66,9 @@ fn execute(cli: Cli) -> Result<()> {
 			if args.json {
 				return tree::write_json(&report, std::io::stdout().lock());
 			}
+			// The commit is a note for people; the entries are the output that can be piped.
 			log::info!("{}: {}", report.source, report.commit);
-			for entry in &report.entries {
-				log::info!("{}\t{}", entry.mode, entry.path);
-			}
-			Ok(())
+			tree::write_text(&report, std::io::stdout().lock())
 		}
 		Command::Source(args) => {
 			if args.remove {

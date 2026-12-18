@@ -569,8 +569,17 @@ pub(crate) fn parse_repository_tree(raw: &[u8]) -> Result<Vec<RepositoryTreeEntr
 		.split(|byte| *byte == 0)
 		.filter(|record| !record.is_empty())
 	{
-		let (meta, path) = split_ls_tree_record(record)?;
+		let (meta, name) = split_ls_tree_record(record)?;
 		let (mode, object_type, id) = parse_ls_tree_metadata(meta)?;
+		// Inspection only reports names, so unlike synchronization it does not require them to
+		// be safe to write; what cannot be shown as text is left out and reported.
+		let Ok(path) = std::str::from_utf8(name) else {
+			log::warn!(
+				"skipping an entry with a non-UTF-8 path: {}",
+				String::from_utf8_lossy(name)
+			);
+			continue;
+		};
 		if !matches!(
 			mode,
 			"040000" | "100644" | "100664" | "100755" | "120000" | "160000"
@@ -601,8 +610,8 @@ pub(crate) fn parse_repository_tree(raw: &[u8]) -> Result<Vec<RepositoryTreeEntr
 	Ok(entries)
 }
 
-/// Splits one NUL-terminated `ls-tree` record into metadata and a validated UTF-8 path.
-fn split_ls_tree_record(record: &[u8]) -> Result<(&str, &str)> {
+/// Splits one NUL-terminated `ls-tree` record into its metadata and the raw path bytes.
+fn split_ls_tree_record(record: &[u8]) -> Result<(&str, &[u8])> {
 	let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
 		return Err(Error::GitOutput("ls-tree record without a tab".to_owned()));
 	};
@@ -610,14 +619,21 @@ fn split_ls_tree_record(record: &[u8]) -> Result<(&str, &str)> {
 	let name = name.get(1..).unwrap_or_default();
 	let meta = std::str::from_utf8(meta)
 		.map_err(|_| Error::GitOutput("ls-tree metadata is not UTF-8".to_owned()))?;
-	let path = std::str::from_utf8(name).map_err(|_| {
-		Error::GitOutput(format!(
-			"repository entry has a non-UTF-8 path: {}",
-			String::from_utf8_lossy(name)
-		))
-	})?;
+	Ok((meta, name))
+}
+
+/// The path of an entry that is going to be written to the project: UTF-8 and safe.
+fn checked_path(name: &[u8]) -> Result<&str> {
+	let path = std::str::from_utf8(name).map_err(|_| non_utf8_path(name))?;
 	paths::check_repo_path(path)?;
-	Ok((meta, path))
+	Ok(path)
+}
+
+fn non_utf8_path(name: &[u8]) -> Error {
+	Error::GitOutput(format!(
+		"repository entry has a non-UTF-8 path: {}",
+		String::from_utf8_lossy(name)
+	))
 }
 
 /// Parses the mode, object type and object id fields of an `ls-tree` record.
@@ -635,11 +651,13 @@ fn parse_ls_tree_metadata(meta: &str) -> Result<(&str, &str, &str)> {
 pub(crate) fn parse_ls_tree(raw: &[u8], remote: &str) -> Result<Vec<TreeEntry>> {
 	let mut entries = Vec::new();
 	for record in raw.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
-		let (meta, path) = split_ls_tree_record(record)?;
+		let (meta, name) = split_ls_tree_record(record)?;
 		let (mode, _kind, id) = parse_ls_tree_metadata(meta)?;
-		if !paths::is_under(path, remote) {
+		let raw_path = std::str::from_utf8(name).map_err(|_| non_utf8_path(name))?;
+		if !paths::is_under(raw_path, remote) {
 			continue;
 		}
+		let path = checked_path(name)?;
 
 		let kind = match mode {
 			"100644" | "100664" => EntryKind::File { executable: false },
@@ -748,5 +766,17 @@ mod tests {
 		let data = vec![b'x'; 4 * 1024 * 1024];
 		let output = run_command(command, "cat", Some(&data)).unwrap();
 		assert_eq!(output.len(), data.len());
+	}
+
+	#[test]
+	fn repository_trees_keep_unusual_but_valid_names_and_skip_what_is_not_text() {
+		let mut raw = format!("100644 blob {ID_A}\tbad\tname\0100644 blob {ID_A}\tok.md\0").into_bytes();
+		raw.extend_from_slice(format!("100644 blob {ID_A}\tbroken-").as_bytes());
+		raw.extend_from_slice(&[0xff, 0xfe, 0]);
+		let entries = parse_repository_tree(&raw).unwrap();
+		let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+		assert_eq!(paths, ["bad\tname", "ok.md"]);
+		// Synchronization stays strict about the same names.
+		assert!(parse_ls_tree(&raw, "").is_err());
 	}
 }

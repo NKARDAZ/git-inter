@@ -224,6 +224,12 @@ contents. Inter resolves the source's pinned commit, branch or tag, or remote
 git inter tree graphics --json
 ```
 
+Without `--json` the command prints one `<mode><TAB><path>` line per entry to
+standard output (the resolved commit goes to standard error), so the listing can
+be piped. Names that cannot be written to a project (control characters, for
+example) are still listed; names that are not valid UTF-8 cannot be shown and are
+skipped with a warning.
+
 The JSON document contains `schema_version`, `source`, the resolved `commit`,
 `entry_count`, and a flat `entries` array in Git tree order. Each entry has a
 repository-relative `path`, `kind` (`directory`, `file`, `symlink`, or

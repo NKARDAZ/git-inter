@@ -339,6 +339,11 @@ fn insert_source_after(text: &str, line: usize, source_path: &str) -> Result<Str
 	let mut entry = String::new();
 	gitconfig::write_entry(&mut entry, "source", source_path);
 	let entry = format!("{indentation}{entry}{newline}");
+	if let Some(anchor) = lines.get_mut(line.saturating_sub(1))
+		&& !anchor.ends_with('\n')
+	{
+		anchor.push_str(newline);
+	}
 	lines.insert(line, entry);
 	Ok(lines.concat())
 }
@@ -982,5 +987,59 @@ mod tests {
 				.contains_key("Core")
 		);
 		assert!(!fx.dir.path().join(".git-inter/run.lock").exists());
+	}
+
+	#[test]
+	fn adding_a_source_after_the_last_line_without_a_line_break_keeps_both_entries() {
+		let fx = Fixture::new();
+		fs::write(
+			fx.config(),
+			"[source \"S\"]\n repository = r\n[artifact \"S\"]\n target = \"out/*\"\n mode = mixed\n source = \"last.md\"",
+		)
+		.unwrap();
+		add_artifact_source(
+			&fx.config(),
+			&fx.lock(),
+			&AddArtifactSourceRequest {
+				source_name: "S",
+				source_path: "new.md",
+				anchor_source_path: "last.md",
+				anchor_target_path: Some("out/*"),
+			},
+		)
+		.unwrap();
+		let config = Config::load(&fx.config()).unwrap();
+		let remotes: Vec<_> = config.artifacts.iter().map(|a| a.remote.as_str()).collect();
+		assert_eq!(remotes, vec!["last.md", "new.md"]);
+	}
+
+	#[test]
+	fn adding_a_source_that_the_artifact_already_has_is_refused() {
+		let fx = Fixture::new();
+		fx.source("S", "https://x/S", None, None).unwrap();
+		add_artifact_sources(
+			&fx.config(),
+			&fx.lock(),
+			&ArtifactSourcesRequest {
+				source_name: "S",
+				source_paths: &["a.md", "b.md"],
+				target_path: "out/*",
+				mixed: true,
+			},
+		)
+		.unwrap();
+		let before = fx.text();
+		let result = add_artifact_source(
+			&fx.config(),
+			&fx.lock(),
+			&AddArtifactSourceRequest {
+				source_name: "S",
+				source_path: "./a.md",
+				anchor_source_path: "b.md",
+				anchor_target_path: Some("out/*"),
+			},
+		);
+		assert!(result.is_err());
+		assert_eq!(fx.text(), before);
 	}
 }

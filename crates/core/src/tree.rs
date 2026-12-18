@@ -73,40 +73,54 @@ pub fn inspect(options: &TreeOptions) -> Result<TreeReport> {
 	})
 }
 
+/// Writes one `mode<TAB>path` line per entry; the commit is reported separately by the caller.
+pub fn write_text<W: Write>(report: &TreeReport, mut output: W) -> Result<()> {
+	for entry in &report.entries {
+		writeln!(output, "{}\t{}", entry.mode, entry.path).map_err(output_io)?;
+	}
+	Ok(())
+}
+
 /// Writes the stable, machine-readable representation of a tree report.
 pub fn write_json<W: Write>(report: &TreeReport, mut output: W) -> Result<()> {
-	write!(output, "{{\n  \"schema_version\": 1,\n  \"source\": ").map_err(json_io)?;
+	write!(output, "{{\n  \"schema_version\": 1,\n  \"source\": ").map_err(output_io)?;
 	write_json_string(&report.source, &mut output)?;
-	write!(output, ",\n  \"commit\": ").map_err(json_io)?;
+	write!(output, ",\n  \"commit\": ").map_err(output_io)?;
 	write_json_string(report.commit.as_str(), &mut output)?;
-	output.write_all(b",\n  \"entries\": [").map_err(json_io)?;
+	output
+		.write_all(b",\n  \"entries\": [")
+		.map_err(output_io)?;
 	for (index, entry) in report.entries.iter().enumerate() {
 		if index > 0 {
-			output.write_all(b",").map_err(json_io)?;
+			output.write_all(b",").map_err(output_io)?;
 		}
 		output
 			.write_all(b"\n    {\n      \"path\": ")
-			.map_err(json_io)?;
+			.map_err(output_io)?;
 		write_json_string(&entry.path, &mut output)?;
-		output.write_all(b",\n      \"kind\": ").map_err(json_io)?;
+		output
+			.write_all(b",\n      \"kind\": ")
+			.map_err(output_io)?;
 		write_json_string(entry_kind(entry), &mut output)?;
-		output.write_all(b",\n      \"mode\": ").map_err(json_io)?;
+		output
+			.write_all(b",\n      \"mode\": ")
+			.map_err(output_io)?;
 		write_json_string(&entry.mode, &mut output)?;
-		output.write_all(b",\n      \"id\": ").map_err(json_io)?;
+		output.write_all(b",\n      \"id\": ").map_err(output_io)?;
 		write_json_string(entry.id.as_str(), &mut output)?;
-		output.write_all(b"\n    }").map_err(json_io)?;
+		output.write_all(b"\n    }").map_err(output_io)?;
 	}
 	if report.entries.is_empty() {
 		output
 			.write_all(b"],\n  \"entry_count\": 0\n}\n")
-			.map_err(json_io)
+			.map_err(output_io)
 	} else {
 		writeln!(
 			output,
 			"\n  ],\n  \"entry_count\": {}\n}}",
 			report.entries.len()
 		)
-		.map_err(json_io)
+		.map_err(output_io)
 	}
 }
 
@@ -119,32 +133,32 @@ fn entry_kind(entry: &RepositoryTreeEntry) -> &'static str {
 	}
 }
 
-fn json_io(error: io::Error) -> Error {
-	Error::GitOutput(format!("cannot write tree JSON: {error}"))
+fn output_io(error: io::Error) -> Error {
+	Error::GitOutput(format!("cannot write the tree: {error}"))
 }
 
 /// Writes one JSON string, including escapes required for arbitrary valid UTF-8 paths.
 fn write_json_string<W: Write>(value: &str, mut output: W) -> Result<()> {
-	output.write_all(b"\"").map_err(json_io)?;
+	output.write_all(b"\"").map_err(output_io)?;
 	for character in value.chars() {
 		match character {
-			'"' => output.write_all(b"\\\"").map_err(json_io)?,
-			'\\' => output.write_all(b"\\\\").map_err(json_io)?,
-			'\u{08}' => output.write_all(b"\\b").map_err(json_io)?,
-			'\u{0c}' => output.write_all(b"\\f").map_err(json_io)?,
-			'\n' => output.write_all(b"\\n").map_err(json_io)?,
-			'\r' => output.write_all(b"\\r").map_err(json_io)?,
-			'\t' => output.write_all(b"\\t").map_err(json_io)?,
-			c if c <= '\u{1f}' => write!(output, "\\u{:04x}", u32::from(c)).map_err(json_io)?,
+			'"' => output.write_all(b"\\\"").map_err(output_io)?,
+			'\\' => output.write_all(b"\\\\").map_err(output_io)?,
+			'\u{08}' => output.write_all(b"\\b").map_err(output_io)?,
+			'\u{0c}' => output.write_all(b"\\f").map_err(output_io)?,
+			'\n' => output.write_all(b"\\n").map_err(output_io)?,
+			'\r' => output.write_all(b"\\r").map_err(output_io)?,
+			'\t' => output.write_all(b"\\t").map_err(output_io)?,
+			c if c <= '\u{1f}' => write!(output, "\\u{:04x}", u32::from(c)).map_err(output_io)?,
 			c => {
 				let mut encoded = [0; 4];
 				output
 					.write_all(c.encode_utf8(&mut encoded).as_bytes())
-					.map_err(json_io)?;
+					.map_err(output_io)?;
 			}
 		}
 	}
-	output.write_all(b"\"").map_err(json_io)
+	output.write_all(b"\"").map_err(output_io)
 }
 
 #[cfg(test)]
@@ -379,6 +393,21 @@ mod tests {
 			format!(
 				"{{\n  \"schema_version\": 1,\n  \"source\": \"empty\",\n  \"commit\": \"{ID}\",\n  \"entries\": [],\n  \"entry_count\": 0\n}}\n"
 			)
+		);
+	}
+
+	#[test]
+	fn plain_output_is_one_mode_and_path_per_line() {
+		let report = TreeReport {
+			source: "s".to_owned(),
+			commit: ObjectId::parse(ID).unwrap(),
+			entries: vec![entry("design", "040000"), entry("design/a.txt", "100644")],
+		};
+		let mut output = Vec::new();
+		write_text(&report, &mut output).unwrap();
+		assert_eq!(
+			String::from_utf8(output).unwrap(),
+			"040000\tdesign\n100644\tdesign/a.txt\n"
 		);
 	}
 }
