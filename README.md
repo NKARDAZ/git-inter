@@ -9,10 +9,6 @@ directory from that source to a local path. Inter records synchronized commits
 in a lock file so that updates are reproducible and upstream changes can be
 compared with the local state.
 
-> ⚠️ DISCLAIMER
-> 
-> The code of this experiment was created entirely by Claude × Kimi.
-
 ## Features
 
 - Import individual files, directories, or complete repository trees.
