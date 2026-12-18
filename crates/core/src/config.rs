@@ -123,6 +123,8 @@ pub struct Artifact {
 	pub remote: String,
 	/// Destination: the exact file path for files, the target directory for directories.
 	pub local: String,
+	/// Whether the source selected the directory's contents with a trailing `/*`.
+	pub remote_contents: bool,
 	pub on_conflict: Option<ConflictPolicy>,
 	/// The target may be shared with other artifacts that are `mixed` as well.
 	pub mixed: bool,
@@ -512,12 +514,14 @@ fn parse_artifact(name: &str, section: &Section) -> Result<Vec<Artifact>> {
 	sources
 		.into_iter()
 		.map(|entry| {
+			let (_, remote_contents) = strip_wildcard(&entry.value)?;
 			let (remote, local) = resolve_mapping(&entry.value, &target.value)
 				.map_err(|error| Error::Config(format!("line {}: {error}", entry.line)))?;
 			Ok(Artifact {
 				source: name.to_owned(),
 				remote,
 				local,
+				remote_contents,
 				on_conflict,
 				mixed,
 				line: section.line,

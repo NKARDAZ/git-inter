@@ -13,6 +13,7 @@
 //! * [`paths`] – validation and normalization of repository and project paths.
 //! * [`sync`] – the orchestration of a whole run.
 //! * [`tree`] – read-only repository tree inspection through the blobless cache.
+//! * [`inspect`] – fast upstream artifact status without local-file analysis.
 
 pub mod backend;
 pub mod config;
@@ -20,6 +21,7 @@ pub mod edit;
 pub mod error;
 pub mod git;
 pub mod gitconfig;
+pub mod inspect;
 pub mod journal;
 pub mod lock;
 pub mod object;

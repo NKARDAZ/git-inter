@@ -67,6 +67,17 @@ pub struct TreeEntry {
 	pub id: ObjectId,
 }
 
+/// One path changed between two commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeChange {
+	pub path: String,
+	pub status: String,
+	pub old_mode: String,
+	pub new_mode: String,
+	pub old_id: ObjectId,
+	pub new_id: ObjectId,
+}
+
 /// One entry of a complete repository tree, including directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryTreeEntry {
@@ -193,6 +204,17 @@ impl GitRepo {
 		run_command(command, &args.join(" "), None)
 	}
 
+	/// Resolves a branch, tag or remote `HEAD` without fetching any objects.
+	pub fn resolve_remote_revision(url: &str, revision: &str) -> Result<ObjectId> {
+		let mut command = git_command();
+		command
+			.args(["ls-remote", "--exit-code"])
+			.arg(url)
+			.arg(revision);
+		let output = run_command(command, "ls-remote", None)?;
+		parse_remote_revision(&output)
+	}
+
 	/// Fetches `revision` (branch, tag or `HEAD`) with depth 1 and no blobs and returns its commit.
 	pub fn fetch_revision(&self, revision: &str) -> Result<ObjectId> {
 		self.fetch_shallow(revision)?;
@@ -275,6 +297,30 @@ impl GitRepo {
 	pub fn list_repository_tree(&self, commit: &ObjectId) -> Result<Vec<RepositoryTreeEntry>> {
 		let output = self.run(&["ls-tree", "-r", "-t", "-z", "--full-tree", commit.as_str()])?;
 		parse_repository_tree(&output)
+	}
+
+	/// Compares two commits below one repository path using tree metadata only.
+	pub fn diff_tree(
+		&self,
+		base: &ObjectId,
+		commit: &ObjectId,
+		path: &str,
+	) -> Result<Vec<TreeChange>> {
+		let mut args = vec![
+			"diff-tree",
+			"-r",
+			"-z",
+			"--no-commit-id",
+			"--no-renames",
+			base.as_str(),
+			commit.as_str(),
+		];
+		if !path.is_empty() {
+			args.push("--");
+			args.push(path);
+		}
+		let output = self.run(&args)?;
+		parse_diff_tree(&output, path)
 	}
 
 	/// Downloads the given blobs in a single request.
@@ -562,6 +608,90 @@ fn detect_remote_algo(url: &str) -> Result<HashAlgo> {
 	Ok(HashAlgo::Sha1)
 }
 
+/// Parses the single hash and optional peeled tag produced by `git ls-remote`.
+fn parse_remote_revision(raw: &[u8]) -> Result<ObjectId> {
+	let text = std::str::from_utf8(raw)
+		.map_err(|_| Error::GitOutput("ls-remote output is not UTF-8".to_owned()))?;
+	let mut lines = text.lines();
+	let Some(first) = lines.next() else {
+		return Err(Error::GitOutput(
+			"the requested remote revision was not found".to_owned(),
+		));
+	};
+	let mut fields = first.split_whitespace();
+	let (Some(id), Some(reference), None) = (fields.next(), fields.next(), fields.next()) else {
+		return Err(Error::GitOutput(format!(
+			"unexpected ls-remote record '{}'",
+			first.trim()
+		)));
+	};
+	if reference.ends_with("^{}") {
+		return Err(Error::GitOutput(
+			"the requested remote revision is not a direct reference".to_owned(),
+		));
+	}
+	let commit = ObjectId::parse(id)?;
+	if let Some(peeled) = lines.next() {
+		let mut fields = peeled.split_whitespace();
+		let (Some(id), Some(reference), None) = (fields.next(), fields.next(), fields.next()) else {
+			return Err(Error::GitOutput(format!(
+				"unexpected ls-remote record '{}'",
+				peeled.trim()
+			)));
+		};
+		if !reference.ends_with("^{}") || lines.next().is_some() {
+			return Err(Error::GitOutput(
+				"unexpected multiple ls-remote records".to_owned(),
+			));
+		}
+		return ObjectId::parse(id);
+	}
+	Ok(commit)
+}
+
+/// Parses the NUL-separated output of `git diff-tree -r -z --no-renames`.
+pub(crate) fn parse_diff_tree(raw: &[u8], remote: &str) -> Result<Vec<TreeChange>> {
+	let mut records = raw
+		.split(|byte| *byte == 0)
+		.filter(|record| !record.is_empty());
+	let mut changes = Vec::new();
+	while let Some(meta) = records.next() {
+		let meta = std::str::from_utf8(meta)
+			.map_err(|_| Error::GitOutput("diff-tree metadata is not UTF-8".to_owned()))?;
+		let meta = meta.strip_prefix(':').unwrap_or(meta);
+		let mut fields = meta.split(' ');
+		let (Some(old_mode), Some(new_mode), Some(old_id), Some(new_id), Some(status), None) = (
+			fields.next(),
+			fields.next(),
+			fields.next(),
+			fields.next(),
+			fields.next(),
+			fields.next(),
+		) else {
+			return Err(Error::GitOutput(format!(
+				"malformed diff-tree record '{meta}'"
+			)));
+		};
+		let path = records
+			.next()
+			.ok_or_else(|| Error::GitOutput("diff-tree record without a path".to_owned()))?;
+		let path = std::str::from_utf8(path).map_err(|_| non_utf8_path(path))?;
+		if !paths::is_under(path, remote) {
+			continue;
+		}
+		paths::check_repo_path(path)?;
+		changes.push(TreeChange {
+			path: path.to_owned(),
+			status: status.to_owned(),
+			old_mode: old_mode.to_owned(),
+			new_mode: new_mode.to_owned(),
+			old_id: ObjectId::parse(old_id)?,
+			new_id: ObjectId::parse(new_id)?,
+		});
+	}
+	Ok(changes)
+}
+
 /// Parses the NUL-separated output of `git ls-tree -r -t -z`.
 pub(crate) fn parse_repository_tree(raw: &[u8]) -> Result<Vec<RepositoryTreeEntry>> {
 	let mut entries = Vec::new();
@@ -701,6 +831,34 @@ mod tests {
 				("src/mod", EntryKind::Submodule),
 			]
 		);
+	}
+
+	#[test]
+	fn parses_remote_revisions_and_peeled_tags() {
+		let branch = format!("{ID_A}\trefs/heads/main\n");
+		assert_eq!(
+			parse_remote_revision(branch.as_bytes()).unwrap().as_str(),
+			ID_A
+		);
+		let tag = format!("{ID_A}\trefs/tags/v1\n{ID_B}\trefs/tags/v1^{{}}\n");
+		assert_eq!(
+			parse_remote_revision(tag.as_bytes()).unwrap().as_str(),
+			ID_B
+		);
+		assert!(parse_remote_revision(b"").is_err());
+	}
+
+	#[test]
+	fn parses_diff_tree_output() {
+		let raw = format!(
+			":100644 100755 {ID_A} {ID_B} M\0src/a.txt\0:100644 000000 {ID_A} 0000000000000000000000000000000000000000 D\0src/old.txt\0"
+		);
+		let changes = parse_diff_tree(raw.as_bytes(), "src").unwrap();
+		assert_eq!(changes.len(), 2);
+		assert_eq!(changes.first().unwrap().path, "src/a.txt");
+		assert_eq!(changes.first().unwrap().status, "M");
+		assert_eq!(changes.first().unwrap().new_mode, "100755");
+		assert_eq!(changes.get(1).unwrap().status, "D");
 	}
 
 	#[test]

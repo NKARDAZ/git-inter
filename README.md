@@ -9,6 +9,17 @@ directory from that source to a local path. Inter records synchronized commits
 in a lock file so that updates are reproducible and upstream changes can be
 compared with the local state.
 
+```mermaid
+flowchart LR
+    Config[".gitinter<br/>sources and artifacts"] --> Resolve["Resolve source revision"]
+    Lock[".gitinter.lock<br/>synchronized bases"] --> Compare["Compare upstream, base and local state"]
+    Resolve --> Compare
+    Compare --> Plan["Plan file changes"]
+    Plan --> Apply["Apply changes atomically"]
+    Apply --> Project["Project files"]
+    Apply --> Lock
+```
+
 ## Features
 
 - Import individual files, directories, or complete repository trees.
@@ -78,6 +89,23 @@ default `.git-inter/cache` directory contain local working state; Inter creates
 a `.gitignore` containing `*` in each of them. On Unix, journal files and
 directory updates are flushed before activation and completion; other platforms
 rely on filesystem rename and flush semantics.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Inter as git-inter
+    participant Remote as Source repository
+    participant Cache as Blobless cache
+    participant Project
+
+    User->>Inter: source + artifact + sync
+    Inter->>Remote: Resolve branch, tag, HEAD or pinned commit
+    Inter->>Cache: Fetch commit and trees with blob:none
+    Inter->>Cache: List only artifact paths
+    Inter->>Project: Compare base and local files
+    Inter->>Cache: Fetch only blobs that must be written
+    Inter->>Project: Apply changes and update .gitinter.lock
+```
 
 ## Sources
 
@@ -223,8 +251,8 @@ git inter tree graphics --json
 Without `--json` the command prints one `<mode><TAB><path>` line per entry to
 standard output (the resolved commit goes to standard error), so the listing can
 be piped. Names that cannot be written to a project (control characters, for
-example) are still listed; names that are not valid UTF-8 cannot be shown and are
-skipped with a warning.
+example) are still listed; names that are not valid UTF-8 cannot be shown and
+are skipped with a warning.
 
 The JSON document contains `schema_version`, `source`, the resolved `commit`,
 `entry_count`, and a flat `entries` array in Git tree order. Each entry has a
@@ -262,6 +290,66 @@ mode/path lines. Use `--locked` to inspect the source commit recorded in the
 lock file instead of resolving its configured revision. `--cache-dir` overrides
 the configured cache location. Tree inspection does not change project files
 or the lock file, but it may create or update the repository cache.
+
+## Fast artifact inspection
+
+Check whether upstream files have changed without running synchronization or
+analyzing local project files:
+
+```shell
+# Inspect every artifact of a source.
+git inter inspect graphics
+
+# Inspect one source path.
+git inter inspect graphics -s design/icons
+
+# Inspect every artifact mapping to this target path.
+git inter inspect graphics -t assets/icons
+
+# Machine-readable output for editor integrations and other automation.
+git inter inspect graphics --json
+```
+
+`-s` and `-t` use normalized repository and project paths and may be combined.
+Wildcard forms from the configuration are accepted: `-s assets/*` selects the
+contents mapping, while `-t vendor/docs/*` selects every source entry mapped
+directly into that target directory. The JSON report includes the resolved and
+locked source commits, each selected
+artifact's source/target paths and configuration line, its base commit, status,
+and changed paths. Statuses are:
+
+| Status | Meaning |
+| --- | --- |
+| `unsynchronized` | The artifact has no base in the lock file. |
+| `up-to-date` | Its base is the resolved source commit. |
+| `unchanged` | The source commit advanced, but this artifact's subtree did not. |
+| `outdated` | Files or modes in this artifact's subtree changed upstream. |
+| `base-unavailable` | Its old base commit could not be loaded for comparison. |
+
+Changed paths include their Git status, old/new modes, and old/new object IDs.
+This is an **upstream-only** check: it does not report local modifications or
+conflict-policy decisions; use `sync --dry-run` when that full analysis is
+needed.
+
+```mermaid
+flowchart TD
+    Start["inspect source"] --> Revision{"Pinned commit?"}
+    Revision -->|Yes| Resolved["Use configured commit"]
+    Revision -->|No| Remote["One git ls-remote"]
+    Remote --> Resolved
+    Resolved --> Base{"Artifact base equals resolved commit?"}
+    Base -->|Yes| Current["up-to-date<br/>no cache or local-file reads"]
+    Base -->|No base| New["unsynchronized"]
+    Base -->|Different| Diff["diff-tree on selected paths<br/>tree metadata only, no blobs"]
+    Diff --> Status["unchanged or outdated"]
+```
+
+For a moving branch, tag, or `HEAD`, an unchanged revision costs one
+`ls-remote`; no cache repository is opened. A pinned commit needs no remote
+query. Only changed revisions open the shared blobless cache and compare tree
+metadata. File contents are never downloaded. Inspection does not modify
+project files, the configuration, or the lock file. `--cache-dir` overrides the
+configured cache location.
 
 ## Synchronization
 
@@ -464,6 +552,8 @@ git inter artifact <source-name> -m <source-path>... <target-path> [--mixed]
 git inter artifact <source-name> --add-source <new-source-path> <anchor-source-path> [anchor-target-path]
 git inter artifact <source-name> <source-path> <target-path> --remove
 git inter tree <source-name> [--json] [--locked] [--cache-dir <path>]
+git inter inspect <source-name> [-s <source-path>] [-t <target-path>]
+                  [--json] [--cache-dir <path>]
 git inter sync [sources...] [--locked] [--dry-run]
                [--on-conflict <policy>] [--backend <backend>]
                [--cache-dir <path>]

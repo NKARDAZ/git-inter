@@ -9,6 +9,7 @@ use git_inter_core::edit::{
 	self, AddArtifactSourceRequest, ArtifactRequest, ArtifactSourcesRequest, SourceRequest,
 };
 use git_inter_core::error::{Error, Result};
+use git_inter_core::inspect::{self, InspectOptions};
 use git_inter_core::sync::{self, SyncOptions};
 use git_inter_core::tree::{self, TreeOptions};
 use git_inter_core::workspace::resolve_path;
@@ -69,6 +70,21 @@ fn execute(cli: Cli) -> Result<()> {
 			// The commit is a note for people; the entries are the output that can be piped.
 			log::info!("{}: {}", report.source, report.commit);
 			tree::write_text(&report, std::io::stdout().lock())
+		}
+		Command::Inspect(args) => {
+			let report = inspect::inspect(&InspectOptions {
+				config_path,
+				lock_path,
+				source: args.source_name,
+				source_path: args.source_path,
+				target_path: args.target_path,
+				cache_dir: args.cache_dir,
+			})?;
+			if args.json {
+				inspect::write_json(&report, std::io::stdout().lock())
+			} else {
+				inspect::write_text(&report, std::io::stdout().lock())
+			}
 		}
 		Command::Source(args) => {
 			if args.remove {

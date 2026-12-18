@@ -35,6 +35,30 @@ pub enum Command {
 	Artifact(ArtifactArgs),
 	/// List the repository tree of a configured source without downloading file contents.
 	Tree(TreeArgs),
+	/// Report upstream artifact changes without analyzing local files.
+	Inspect(InspectArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InspectArgs {
+	/// Name of the configured source to inspect.
+	pub source_name: String,
+
+	/// Select the artifact with this source path.
+	#[arg(short = 's', value_name = "SOURCE_PATH")]
+	pub source_path: Option<String>,
+
+	/// Select all artifacts with this target path.
+	#[arg(short = 't', value_name = "TARGET_PATH")]
+	pub target_path: Option<String>,
+
+	/// Write a machine-readable JSON document to standard output.
+	#[arg(long)]
+	pub json: bool,
+
+	/// Directory for cached repositories; overrides the configuration.
+	#[arg(long)]
+	pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -323,6 +347,31 @@ mod tests {
 				locked: true,
 				cache_dir: Some(ref cache_dir),
 			}) if source_name == "graphics" && cache_dir == &PathBuf::from(".cache/inter")
+		));
+	}
+
+	#[test]
+	fn parses_inspect_selectors_and_json() {
+		let cli = Cli::try_parse_from([
+			"git-inter",
+			"inspect",
+			"graphics",
+			"-s",
+			"design/icons",
+			"-t",
+			"assets/icons",
+			"--json",
+		])
+		.unwrap();
+		assert!(matches!(
+			cli.command,
+			Command::Inspect(InspectArgs {
+				ref source_name,
+				source_path: Some(ref source_path),
+				target_path: Some(ref target_path),
+				json: true,
+				cache_dir: None,
+			}) if source_name == "graphics" && source_path == "design/icons" && target_path == "assets/icons"
 		));
 	}
 
